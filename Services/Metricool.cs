@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.AspNetCore.DataProtection;
@@ -103,4 +103,71 @@ public class MetricoolClient(IHttpClientFactory factory, IConfiguration config, 
         if (data.ValueKind != JsonValueKind.Object || !data.TryGetProperty("id", out var postId)) throw new RuleException("Metricool returned no post ID. Check the Metricool planner before retrying.");
         return postId.ToString();
     }
+
+    private static string S(JsonElement e, string name) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString()! : "";
+    private static JsonElement Data(JsonDocument d) => d.RootElement.ValueKind == JsonValueKind.Object && d.RootElement.TryGetProperty("data", out var x) ? x : d.RootElement;
+    public static string NetworkName(string metricoolNetwork) => Networks.FirstOrDefault(n => n.Value == metricoolNetwork.ToLowerInvariant()).Key ?? metricoolNetwork;
+    private static string Day(DateTime d) => d.ToString("yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture);
+
+    // A post in Metricool's planner, with each network's status (PUBLISHED, PENDING, ERROR...) and public link.
+    public record ProviderState(string Network, string Status, string Url, string Detail);
+    public async Task<ProviderState[]> Post(string blogId, string postId, CancellationToken ct)
+    {
+        Rules.Require(System.Text.RegularExpressions.Regex.IsMatch(postId, "^[0-9]{1,18}$"), "Unknown Metricool post.");
+        using var doc = await Json(Request(HttpMethod.Get, $"/v2/scheduler/posts/{postId}", blogId), ct);
+        var data = Data(doc);
+        if (data.ValueKind != JsonValueKind.Object || !data.TryGetProperty("providers", out var providers) || providers.ValueKind != JsonValueKind.Array) return [];
+        return providers.EnumerateArray().Select(p => new ProviderState(NetworkName(S(p, "network")), S(p, "status").ToUpperInvariant(), S(p, "publicUrl"), S(p, "detailedStatus"))).ToArray();
+    }
+
+    // Published posts on every network of the brand in a period, with their metrics (likes, comments, impressions...).
+    public record SummaryPost(string Network, string Text, string Link, string Picture, string Date, string Type, Dictionary<string, double> Metrics);
+    public async Task<SummaryPost[]> Posts(string blogId, DateTime from, DateTime to, string timeZone, CancellationToken ct)
+    {
+        var r = Request(HttpMethod.Get, "/v2/analytics/brand-summary/posts", blogId);
+        r.RequestUri = new Uri($"{r.RequestUri}&from={Day(from)}&to={Day(to)}&timezone={Uri.EscapeDataString(timeZone)}");
+        using var doc = await Json(r, ct);
+        var data = Data(doc);
+        if (data.ValueKind != JsonValueKind.Array) return [];
+        return data.EnumerateArray().Select(p =>
+        {
+            var metrics = new Dictionary<string, double>();
+            if (p.TryGetProperty("metrics", out var m) && m.ValueKind == JsonValueKind.Object)
+                foreach (var x in m.EnumerateObject()) if (x.Value.ValueKind == JsonValueKind.Number) metrics[x.Name] = x.Value.GetDouble();
+            var date = p.TryGetProperty("publicationDate", out var d) ? S(d, "dateTime") : "";
+            var network = S(p, "networkConnection") is { Length: > 0 } nc ? nc : S(p, "network");
+            return new SummaryPost(NetworkName(network.Replace("_business", "")), S(p, "text"), S(p, "link"), S(p, "picture"), date, S(p, "type"), metrics);
+        }).ToArray();
+    }
+
+    // One metric over a period: its values and Metricool's aggregate. Null when Metricool has no data for it.
+    public record Point(string Date, double Value);
+    public record Series(string Metric, double? Total, double? Last, Point[] Values);
+    public async Task<Series?> Timeline(string blogId, string network, string metric, DateTime from, DateTime to, string timeZone, string subject, CancellationToken ct)
+    {
+        var r = Request(HttpMethod.Get, "/v2/analytics/timelines", blogId);
+        r.RequestUri = new Uri($"{r.RequestUri}&network={network}&metric={metric}&from={Day(from)}&to={Day(to)}&timezone={Uri.EscapeDataString(timeZone)}{(subject.Length > 0 ? "&subject=" + subject : "")}");
+        using var doc = await Json(r, ct);
+        var data = Data(doc);
+        var series = data.ValueKind == JsonValueKind.Array ? data.EnumerateArray().FirstOrDefault() : data;
+        if (series.ValueKind != JsonValueKind.Object || !series.TryGetProperty("values", out var values) || values.ValueKind != JsonValueKind.Array) return null;
+        var points = values.EnumerateArray().Where(v => v.TryGetProperty("value", out var n) && n.ValueKind == JsonValueKind.Number)
+            .Select(v => new Point(S(v, "dateTime"), v.GetProperty("value").GetDouble())).OrderBy(v => v.Date).ToArray();
+        double? total = series.TryGetProperty("aggregate", out var a) && a.ValueKind == JsonValueKind.Object && a.TryGetProperty("value", out var av) && av.ValueKind == JsonValueKind.Number ? av.GetDouble() : null;
+        return new Series(metric, total, points.Length > 0 ? points[^1].Value : null, points);
+    }
+
+    // Metricool's best hours to post on a network (0-6 = Monday-Sunday as Metricool numbers them), highest value first.
+    public async Task<(int Day, int Hour, int Value)[]> BestTimes(string blogId, string network, DateTime from, DateTime to, string timeZone, CancellationToken ct)
+    {
+        var r = Request(HttpMethod.Get, $"/v2/scheduler/besttimes/{network}", blogId);
+        r.RequestUri = new Uri($"{r.RequestUri}&start={Day(from)}&end={Day(to)}&timezone={Uri.EscapeDataString(timeZone)}");
+        using var doc = await Json(r, ct);
+        var data = Data(doc);
+        if (data.ValueKind != JsonValueKind.Array) return [];
+        return data.EnumerateArray().Where(d => d.TryGetProperty("dayOfWeek", out _) && d.TryGetProperty("bestTimesByHour", out var h) && h.ValueKind == JsonValueKind.Array)
+            .SelectMany(d => d.GetProperty("bestTimesByHour").EnumerateArray().Select(h => (d.GetProperty("dayOfWeek").GetInt32(), h.GetProperty("hourOfDay").GetInt32(), h.GetProperty("value").GetInt32())))
+            .OrderByDescending(x => x.Item3).ToArray();
+    }
+    public static string Network(string platform) => Networks[platform];
 }

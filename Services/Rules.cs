@@ -21,6 +21,41 @@ public static class Rules
         var p = await db.Posts.FindAsync(id) ?? throw new RuleException("Post not found.", 404); await Brand(ctx, db, p.BrandId); return p;
     }
     public static void Platform(string platform) => Require(ContentService.Platforms.Contains(platform), "Choose LinkedIn, Instagram, Facebook or Google Business.");
+    // One or more networks, comma-separated, each listed once. Returns them in the standard order.
+    public static string[] Networks(string platforms)
+    {
+        var list = platforms.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        Require(list.Length > 0 && list.All(ContentService.Platforms.Contains) && list.Distinct().Count() == list.Length, "Choose one or more of LinkedIn, Instagram, Facebook and Google Business.");
+        return ContentService.Platforms.Where(list.Contains).ToArray();
+    }
+    // The longest caption every chosen network accepts. Google gets a shortened copy when sent with others, so it only limits Google-only posts.
+    public static int CaptionLimit(string[] networks)
+    {
+        var limits = networks.Where(n => n != "Google" || networks.Length == 1).Select(n => n == "Facebook" ? 63206 : ContentService.CaptionLimit(n)).ToArray();
+        return limits.Length > 0 ? limits.Min() : 1500;
+    }
+    // The caption as sent to one network: one caption is written for all of them, and adjusted here (and in the previews).
+    public static string NetworkCaption(string caption, string network)
+    {
+        var text = caption.Trim();
+        if (network == "Google")
+        {
+            text = Regex.Replace(text, @"(?<=^|\s)#[\p{L}\p{N}_]+", "").Trim();
+            text = Regex.Replace(Regex.Replace(text, @"[ \t]+\n", "\n"), @"\n{3,}", "\n\n").Trim();
+        }
+        if (network == "Instagram")
+        {
+            var links = Regex.Matches(text, @"https?://[^\s]+").Count;
+            if (links > 0)
+            {
+                text = Regex.Replace(Regex.Replace(text, @"[ \t]*https?://[^\s]+", ""), @"\n{3,}", "\n\n").Trim();
+                if (!Regex.IsMatch(text, "link in (our )?bio", RegexOptions.IgnoreCase)) text += "\n\nLink in bio.";
+            }
+        }
+        var limit = network == "Facebook" ? 63206 : ContentService.CaptionLimit(network);
+        if (text.Length > limit) { var cut = text[..(limit - 1)]; var space = cut.LastIndexOf(' '); text = (space > limit / 2 ? cut[..space] : cut).TrimEnd() + "…"; }
+        return text;
+    }
     // Google Business Profile has no direct connection here: it is published through Metricool.
     public static void DirectPlatform(string platform) => Require(platform is "LinkedIn" or "Instagram" or "Facebook", "Choose LinkedIn, Instagram or Facebook. Google Business posts are published through Metricool.");
     public static void ValidateLogin(LoginInput i)
@@ -37,18 +72,18 @@ public static class Rules
     }
     public static async Task ValidatePost(PostInput i, int brandId, MarketingDb db)
     {
-        Platform(i.Platform); Require(!string.IsNullOrWhiteSpace(i.Title) && i.Title.Length <= 160, "Add a title under 160 characters.");
-        var limit = i.Platform == "Facebook" ? 63206 : ContentService.CaptionLimit(i.Platform);
+        var networks = Networks(i.Platform); Require(!string.IsNullOrWhiteSpace(i.Title) && i.Title.Length <= 160, "Add a title under 160 characters.");
+        var limit = CaptionLimit(networks);
         Require(!string.IsNullOrWhiteSpace(i.Caption) && i.Caption.Length <= limit, $"Add a caption under {limit:N0} characters.");
         if (i.AssetId != "")
         {
             var asset = await db.Assets.SingleOrDefaultAsync(a => a.Id == i.AssetId && a.BrandId == brandId);
             Require(asset is not null, "Choose an asset belonging to this brand.");
-            Require(asset!.ContentType != "application/pdf" || i.Platform == "LinkedIn", "PDF carousels can only be posted to LinkedIn.");
+            Require(asset!.ContentType != "application/pdf" || networks is ["LinkedIn"], "PDF carousels can only be posted to LinkedIn.");
         }
         Require(i.SuggestedAt is null || (i.SuggestedAt > DateTime.UtcNow.AddYears(-1) && i.SuggestedAt < DateTime.UtcNow.AddYears(2)), "Choose a suggested publish time within the next two years.");
     }
-    public static void ApplyPost(Post p, PostInput i) { p.Title = i.Title.Trim(); p.Platform = i.Platform; p.Caption = i.Caption.Trim(); p.AssetId = i.AssetId; p.ScheduledAt = i.SuggestedAt?.ToUniversalTime(); }
+    public static void ApplyPost(Post p, PostInput i) { p.Title = i.Title.Trim(); p.Platform = string.Join(',', Networks(i.Platform)); p.Caption = i.Caption.Trim(); p.AssetId = i.AssetId; p.ScheduledAt = i.SuggestedAt?.ToUniversalTime(); }
     public static bool PublicUrl(IConfiguration c) => Uri.TryCreate(c["PublicBaseUrl"], UriKind.Absolute, out var uri) && uri.Scheme == "https" && !uri.IsLoopback;
 }
 public class Storage(string root)

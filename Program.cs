@@ -60,6 +60,10 @@ builder.Services.AddHttpClient("website", c => c.Timeout = TimeSpan.FromSeconds(
 builder.Services.AddScoped<WebsiteClient>();
 PageFetcher.Register(builder.Services);
 builder.Services.AddHostedService<PublishingWorker>();
+builder.Services.AddSingleton<AutopilotSettings>();
+builder.Services.AddSingleton<AutopilotState>();
+builder.Services.AddScoped<AutopilotService>();
+builder.Services.AddHostedService<AutopilotWorker>();
 var app = builder.Build();
 using (var scope = app.Services.CreateScope())
 {
@@ -189,40 +193,101 @@ api.MapPut("/posts/{id:int}", async (int id, PostInput input, HttpContext ctx, M
 {
     var post = await Rules.Post(ctx, db, id); Rules.Require(post.Status is "Draft" or "ChangesRequested" or "InReview" or "Approved", "Return this post to draft before editing.", 409);
     Rules.Require(input.Version == post.Version, "This post changed. Refresh before saving.", 409);
-    await Rules.ValidatePost(input, post.BrandId, db); Rules.ApplyPost(post, input); post.Status = "Draft"; post.ApprovedBy = null; post.Version++; post.UpdatedAt = DateTime.UtcNow;
-    db.Audit.Add(new AuditEntry { BrandId = post.BrandId, PostId = id, UserId = Rules.UserId(ctx), Action = "Edited; approval reset" }); await db.SaveChangesAsync(); return post;
+    await Rules.ValidatePost(input, post.BrandId, db);
+    // An approver editing a post under review keeps it in review (they are the reviewer); other edits go back to draft.
+    var stays = post.Status == "InReview" && (ctx.User.IsInRole("Admin") || ctx.User.IsInRole("Approver"));
+    var slot = post.ScheduledAt; Rules.ApplyPost(post, input);
+    if (post.Autopilot && input.SuggestedAt is null) post.ScheduledAt = slot;
+    post.Status = stays ? "InReview" : "Draft"; post.ApprovedBy = null; post.Version++; post.UpdatedAt = DateTime.UtcNow;
+    db.Audit.Add(new AuditEntry { BrandId = post.BrandId, PostId = id, UserId = Rules.UserId(ctx), Action = stays ? "Edited by the approver" : "Edited; approval reset" }); await db.SaveChangesAsync(); return post;
 });
-api.MapPost("/posts/{id:int}/transition", async (int id, TransitionInput input, HttpContext ctx, MarketingDb db, MetricoolClient metricool, MetricoolSettings metricoolSettings) =>
+api.MapPost("/posts/{id:int}/transition", async (int id, TransitionInput input, HttpContext ctx, MarketingDb db, MetricoolClient metricool, MetricoolSettings metricoolSettings, AutopilotService autopilot) =>
 {
     var post = await Rules.Post(ctx, db, id); Rules.Require(input.Version == post.Version, "This post changed. Refresh and try again.", 409);
-    var old = post.Status;
+    var old = post.Status; var note = "";
     switch (input.Action)
     {
         case "review": Rules.Require(old is "Draft" or "ChangesRequested", "Only drafts can be submitted."); post.Status = "InReview"; break;
-        case "approve": Rules.Approver(ctx); Rules.Require(old == "InReview", "Submit the post for review first."); post.Status = "Approved"; post.ApprovedBy = Rules.UserId(ctx); break;
+        case "approve":
+            Rules.Approver(ctx); Rules.Require(old == "InReview", "Submit the post for review first."); post.Status = "Approved"; post.ApprovedBy = Rules.UserId(ctx);
+            // An approved Autopilot post books its slot straight away when publishing is on (otherwise once it is turned on).
+            if (post.Autopilot && builder.Configuration.GetValue<bool>("Publishing:Enabled"))
+                try { note = $" for {await autopilot.Book(post, ctx.RequestAborted)}"; }
+                catch (RuleException e) { post.Error = e.Message; }
+            break;
         case "changes": Rules.Approver(ctx); Rules.Require(old == "InReview", "Post is not in review."); Rules.Require(!string.IsNullOrWhiteSpace(input.Note) && input.Note.Length <= 2000, "Add a review note (up to 2,000 characters)."); post.Status = "ChangesRequested"; post.ReviewNote = input.Note; break;
-        case "draft": Rules.Require(old is "InReview" or "Approved" or "Scheduled" or "ChangesRequested", "This post cannot return to draft."); post.Status = "Draft"; post.ApprovedBy = null; post.ScheduledAt = null; break;
+        case "draft":
+            Rules.Require(old is "InReview" or "Approved" or "Scheduled" or "ChangesRequested", "This post cannot return to draft."); post.Status = "Draft"; post.ApprovedBy = null;
+            // Autopilot posts keep their slot as the suggested time; other posts lose the scheduled time.
+            if (!post.Autopilot) post.ScheduledAt = null;
+            break;
         case "schedule":
         case "publish":
-            Rules.Approver(ctx); Rules.Require(old == "Approved", "Only approved posts can be published.");
-            Rules.Require(builder.Configuration.GetValue<bool>("Publishing:Enabled"), "Live publishing is disabled. Enable Publishing__Enabled on the server after configuring accounts.");
-            var account = await Publisher.Destination(db, metricoolSettings, post.BrandId, post.Platform);
+            Rules.Approver(ctx);
+            // Approvers schedule or publish approved posts; an administrator may also post a draft immediately ("Post now").
+            if (input.Action == "publish" && old is "Draft" or "ChangesRequested" or "InReview") Rules.Admin(ctx);
+            else Rules.Require(old == "Approved", "Only approved posts can be published.");
             var scheduled = input.Action == "publish" ? DateTime.UtcNow : input.ScheduledAt?.ToUniversalTime();
             Rules.Require(scheduled.HasValue && (input.Action == "publish" || scheduled > DateTime.UtcNow), "Choose a future date and time.");
-            Rules.Require(account is not null && account.VerifiedAt.HasValue && account.ExpiresAt > scheduled, "Map this brand to Metricool, or connect and verify an account with a token valid through the publish time.");
-            var viaMetricool = account!.Platform == MetricoolClient.Platform;
-            if (viaMetricool) Rules.Require((await metricool.Brand(account.ExternalId)).Networks.Contains(post.Platform), $"Connect {post.Platform} to the Metricool brand '{account.Name}' first.");
-            Rules.Require(post.Platform != "Instagram" || post.AssetId.Length > 0, "Instagram requires an image.");
-            if (post.AssetId.Length > 0 && (viaMetricool || post.Platform is "Instagram" or "Facebook")) Rules.Require(Rules.PublicUrl(builder.Configuration), $"Configure an HTTPS PublicBaseUrl so {(viaMetricool ? "Metricool" : "Meta")} can retrieve the creative.");
-            if (post.Platform == "Instagram") Rules.Require((await db.Assets.FindAsync(post.AssetId))?.ContentType == "image/jpeg", "Instagram requires a JPEG creative. Use the creative builder or upload a JPEG.");
-            post.Status = "Scheduled"; post.ScheduledAt = scheduled; break;
+            await Publisher.CheckReady(db, metricoolSettings, metricool, builder.Configuration, post, scheduled!.Value);
+            if (old != "Approved") post.ApprovedBy = Rules.UserId(ctx);
+            post.Status = "Scheduled"; post.ScheduledAt = scheduled; post.Error = ""; break;
+        case "retry":
+            // Sends the post again to the networks that failed; networks that already have it are skipped.
+            Rules.Approver(ctx); Rules.Require(old == "NeedsAttention", "Only posts that need attention can be retried.");
+            await Publisher.CheckReady(db, metricoolSettings, metricool, builder.Configuration, post, DateTime.UtcNow);
+            var keep = post.Deliveries.Where(d => d.Value.State is "sent" or "live").ToDictionary();
+            post.RemoteId = keep.Count > 0 ? Delivery.Write(keep) : ""; post.Status = "Scheduled"; post.ScheduledAt = DateTime.UtcNow; post.Error = "";
+            note = keep.Count > 0 ? $" (retrying {string.Join(", ", post.Networks.Except(keep.Keys))})" : "";
+            break;
         case "archive": Rules.Require(old is not "Publishing" and not "Scheduled", "Cancel scheduling before archiving."); post.Status = "Archived"; break;
         default: throw new RuleException("Unknown action.");
     }
     post.Version++; post.UpdatedAt = DateTime.UtcNow;
-    db.Audit.Add(new AuditEntry { BrandId = post.BrandId, PostId = id, UserId = Rules.UserId(ctx), Action = $"{old} → {post.Status}" });
+    db.Audit.Add(new AuditEntry { BrandId = post.BrandId, PostId = id, UserId = Rules.UserId(ctx), Action = $"{old} → {post.Status}{note}" });
     await db.SaveChangesAsync(); return post;
 });
+// The approver can untick a network for one post without sending it back to draft.
+api.MapPut("/posts/{id:int}/networks", async (int id, NetworksInput input, HttpContext ctx, MarketingDb db) =>
+{
+    Rules.Approver(ctx); var post = await Rules.Post(ctx, db, id); Rules.Require(input.Version == post.Version, "This post changed. Refresh and try again.", 409);
+    Rules.Require(post.Status is "Draft" or "ChangesRequested" or "InReview" or "Approved", "Change networks before the post is scheduled.", 409);
+    var networks = Rules.Networks(string.Join(',', input.Networks));
+    Rules.Require(post.Caption.Length <= Rules.CaptionLimit(networks), $"The caption is too long for {string.Join(", ", networks)}.");
+    if (post.AssetId.Length > 0) Rules.Require((await db.Assets.FindAsync(post.AssetId))?.ContentType != "application/pdf" || networks is ["LinkedIn"], "PDF carousels can only be posted to LinkedIn.");
+    post.Platform = string.Join(',', networks); post.Version++; post.UpdatedAt = DateTime.UtcNow;
+    db.Audit.Add(new AuditEntry { BrandId = post.BrandId, PostId = id, UserId = Rules.UserId(ctx), Action = $"Networks set to {string.Join(", ", networks)}" });
+    await db.SaveChangesAsync(); return post;
+});
+// A new premium image, or a whole new post (copy and image) on the same topic, for a post still being reviewed.
+api.MapPost("/posts/{id:int}/regenerate", async (int id, RegenerateInput input, HttpContext ctx, MarketingDb db, ContentService content, AutopilotSettings settings, AutopilotState autopilotState, AutopilotService autopilot) =>
+{
+    var post = await Rules.Post(ctx, db, id); Rules.Require(input.Version == post.Version, "This post changed. Refresh and try again.", 409);
+    Rules.Require(ctx.User.IsInRole("Admin") || ctx.User.IsInRole("Approver") || post.CreatedBy == Rules.UserId(ctx), "Approver access required.", 403);
+    Rules.Require(post.Status is "Draft" or "ChangesRequested" or "InReview" or "Approved", "Return this post to draft before changing it.", 409);
+    Rules.Require(input.Part is "image" or "all", "Choose what to regenerate.");
+    var c = settings.Current;
+    Rules.Require(autopilotState.SpentThisMonth + ContentService.PremiumImageCost <= c.MonthlyBudget, $"This month's image budget ({c.MonthlyBudget:0.##} USD) is used up. Raise it under Settings, Autopilot.");
+    var brand = await db.Brands.FindAsync(post.BrandId) ?? throw new RuleException("Brand not found.", 404);
+    var meta = autopilotState.Read().Posts.GetValueOrDefault(post.Id) ?? new AutopilotPostMeta(post.Title, "", post.Title, DateTime.UtcNow);
+    string headline = post.Title, kicker = meta.Kicker, direction = meta.Direction;
+    if (input.Part == "all")
+    {
+        var zone = AutopilotSettings.Zone(c.TimeZone);
+        var copy = await content.AutopilotCopy(brand, meta.Topic, post.Networks, TimeZoneInfo.ConvertTimeFromUtc(post.ScheduledAt ?? DateTime.UtcNow, zone), c);
+        post.Title = copy.Title[..Math.Min(copy.Title.Length, 160)]; post.Caption = copy.Caption.Length > Rules.CaptionLimit(post.Networks) ? copy.Caption[..Rules.CaptionLimit(post.Networks)] : copy.Caption;
+        (headline, kicker, direction) = (copy.Headline, copy.Kicker, copy.Direction);
+        autopilotState.Update(s => s.Posts[post.Id] = meta with { Kicker = kicker, Direction = direction });
+    }
+    var asset = await content.PremiumCreative(brand, headline, kicker, direction, c.ImageStyle, c.LookNotes, c.Logo);
+    autopilotState.AddSpend(ContentService.PremiumImageCost);
+    post.AssetId = asset.Id;
+    // Changed content needs a fresh approval.
+    if (post.Status == "Approved") { post.Status = "InReview"; post.ApprovedBy = null; }
+    post.Version++; post.UpdatedAt = DateTime.UtcNow;
+    db.Audit.Add(new AuditEntry { BrandId = post.BrandId, PostId = id, UserId = Rules.UserId(ctx), Action = input.Part == "all" ? "Regenerated copy and image" : "Regenerated the image" });
+    await db.SaveChangesAsync(); return post;
+}).RequireRateLimiting("ai");
 api.MapGet("/brands/{brandId:int}/accounts", async (int brandId, HttpContext ctx, MarketingDb db) => { await Rules.Brand(ctx, db, brandId); return await db.Accounts.Where(x => x.BrandId == brandId).ToListAsync(); });
 api.MapPost("/brands/{brandId:int}/accounts", async (int brandId, AccountInput input, HttpContext ctx, MarketingDb db, IDataProtectionProvider protection) =>
 {
@@ -517,7 +582,7 @@ api.MapPost("/accounts/{id:int}/verify", async (int id, HttpContext ctx, Marketi
 api.MapDelete("/accounts/{id:int}", async (int id, HttpContext ctx, MarketingDb db) =>
 {
     Rules.Admin(ctx); var account = await db.Accounts.FindAsync(id) ?? throw new RuleException("Account not found.", 404); await Rules.Brand(ctx, db, account.BrandId);
-    Rules.Require(!await db.Posts.AnyAsync(x => x.BrandId == account.BrandId && (account.Platform == MetricoolClient.Platform || x.Platform == account.Platform) && (x.Status == "Scheduled" || x.Status == "Publishing")), "Cancel scheduled posts before disconnecting this account.");
+    Rules.Require(!await db.Posts.AnyAsync(x => x.BrandId == account.BrandId && (account.Platform == MetricoolClient.Platform || x.Platform.Contains(account.Platform)) && (x.Status == "Scheduled" || x.Status == "Publishing")), "Cancel scheduled posts before disconnecting this account.");
     db.Accounts.Remove(account); await db.SaveChangesAsync(); return Results.Ok();
 });
 api.MapPost("/brands/{brandId:int}/assets", async (int brandId, HttpContext ctx, MarketingDb db, Storage files) =>
@@ -561,6 +626,93 @@ api.MapPost("/brands/{brandId:int}/generate-image", async (int brandId, Generate
 {
     var brand = await Rules.Brand(ctx, db, brandId); Rules.Require(input.Brief.Length is > 5 and <= 4000, "Enter a creative brief between 6 and 4,000 characters."); return await service.Image(brand, input.Brief);
 }).RequireRateLimiting("ai");
+// A premium creative for a post written by hand: AI artwork with the headline, eyebrow and logo set on top.
+api.MapPost("/brands/{brandId:int}/creative", async (int brandId, CreativeInput input, HttpContext ctx, MarketingDb db, ContentService service, AutopilotSettings settings, AutopilotState autopilotState) =>
+{
+    var brand = await Rules.Brand(ctx, db, brandId);
+    Rules.Require(input.Headline.Trim().Length is > 0 and <= 110 && input.Kicker.Length <= 50 && input.Brief.Length <= 2000, "Add a headline (up to 110 characters) and keep the brief under 2,000 characters.");
+    var c = settings.Current;
+    Rules.Require(autopilotState.SpentThisMonth + ContentService.PremiumImageCost <= c.MonthlyBudget, $"This month's image budget ({c.MonthlyBudget:0.##} USD) is used up. An administrator can raise it under Settings, Autopilot.");
+    var asset = await service.PremiumCreative(brand, input.Headline.Trim(), input.Kicker.Trim(), input.Brief.Trim().Length > 0 ? input.Brief.Trim() : input.Headline.Trim(), AutopilotSettings.Styles.Contains(input.Style) ? input.Style : c.ImageStyle, c.LookNotes, c.Logo);
+    autopilotState.AddSpend(ContentService.PremiumImageCost);
+    return asset;
+}).RequireRateLimiting("ai");
+object AutopilotStatus(AutopilotSettings s, AutopilotState state, OpenAiSettings ai)
+{
+    var d = state.Read();
+    return new
+    {
+        config = s.Current, saved = s.Saved, aiConfigured = ai.Configured, spentThisMonth = d.Spend.GetValueOrDefault(AutopilotState.Month(DateTime.UtcNow)), imageCost = ContentService.PremiumImageCost,
+        message = d.Message, messageAt = d.MessageAt, running = d.Requested, lastRun = d.LastRun, styles = AutopilotSettings.Styles, zones = AutopilotSettings.Zones
+    };
+}
+api.MapGet("/autopilot", (HttpContext ctx, AutopilotSettings s, AutopilotState state, OpenAiSettings ai) => { Rules.Approver(ctx); return AutopilotStatus(s, state, ai); });
+api.MapPut("/autopilot", async (AutopilotConfig input, HttpContext ctx, MarketingDb db, AutopilotSettings s, AutopilotState state, OpenAiSettings ai) =>
+{
+    Rules.Admin(ctx); s.Save(input, await db.Brands.Select(b => b.Id).ToArrayAsync());
+    db.Audit.AddRange((input.BrandIds.Length > 0 ? input.BrandIds : await db.Brands.Select(b => b.Id).ToArrayAsync()).Select(b => new AuditEntry { BrandId = b, UserId = Rules.UserId(ctx), Action = input.Paused ? "Autopilot settings saved (paused)" : "Autopilot settings saved (on)" }));
+    await db.SaveChangesAsync(); return AutopilotStatus(s, state, ai);
+});
+api.MapPost("/autopilot/run", async (AutopilotRunInput input, HttpContext ctx, MarketingDb db, AutopilotSettings s, AutopilotState state, OpenAiSettings ai) =>
+{
+    Rules.Admin(ctx); await Rules.Brand(ctx, db, input.BrandId);
+    Rules.Require(ai.Configured, "Add an OpenAI API key under Settings first.");
+    state.Update(x => { if (!x.Requested.Contains(input.BrandId)) x.Requested.Add(input.BrandId); });
+    return AutopilotStatus(s, state, ai);
+});
+// Analytics from Metricool for one brand: follower and reach figures per network, best times to post, and published posts
+// with their metrics (matched to Studio posts through their public links).
+api.MapGet("/brands/{brandId:int}/analytics", async (int brandId, int? days, HttpContext ctx, MarketingDb db, MetricoolClient metricool, MetricoolSettings settings, AutopilotSettings autopilotSettings, CancellationToken ct) =>
+{
+    await Rules.Brand(ctx, db, brandId);
+    var account = settings.Configured ? await db.Accounts.SingleOrDefaultAsync(x => x.BrandId == brandId && x.Platform == MetricoolClient.Platform, ct) : null;
+    Rules.Require(account is not null, "Map this brand to Metricool under Accounts to see its analytics.");
+    var period = Math.Clamp(days ?? 30, 7, 90);
+    var tz = autopilotSettings.Current.TimeZone;
+    var zone = AutopilotSettings.Zone(tz);
+    var to = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, zone); var from = to.Date.AddDays(-period + 1);
+    var networks = (await metricool.Brand(account!.ExternalId, ct)).Networks;
+    var errors = new List<string>();
+    // Account-level figures Metricool documents for each network.
+    var wanted = new (string Network, string Label, string Metric, string Subject, bool Sum)[]
+    {
+        ("LinkedIn", "Followers", "followers", "account", false), ("LinkedIn", "Impressions", "impressionCount", "account", true), ("LinkedIn", "Clicks", "clickCount", "account", true),
+        ("Facebook", "Page followers", "pageFollows", "account", false), ("Facebook", "Page impressions", "pageImpressions", "account", true), ("Facebook", "Post interactions", "postsInteractions", "account", true),
+        ("Instagram", "New followers", "delta_followers", "account", true), ("Instagram", "Post reach", "reach", "posts", true), ("Instagram", "Post interactions", "interactions", "posts", true),
+        ("Google", "Profile views", "business_impressions_total", "", true), ("Google", "Website clicks", "website_clicks", "", true), ("Google", "Calls", "call_clicks", "", true),
+    };
+    var figures = new List<object>();
+    foreach (var w in wanted.Where(w => networks.Contains(w.Network)))
+    {
+        try
+        {
+            var series = await metricool.Timeline(account.ExternalId, MetricoolClient.Network(w.Network), w.Metric, from, to, tz, w.Subject, ct);
+            if (series is null) continue;
+            figures.Add(new { network = w.Network, label = w.Label, value = w.Sum ? series.Total ?? series.Values.Sum(v => v.Value) : series.Last, points = series.Values.Select(v => v.Value).TakeLast(90) });
+        }
+        catch (RuleException e) { errors.Add($"{w.Network} {w.Label.ToLowerInvariant()}: {e.Message}"); }
+    }
+    object[] posts = [];
+    try
+    {
+        var studio = await db.Posts.Where(p => p.BrandId == brandId && p.PublishedAt != null && p.PublishedAt > DateTime.UtcNow.AddDays(-period - 2)).ToListAsync(ct);
+        var byUrl = studio.SelectMany(p => p.Deliveries.Values.Where(d => d.Url.Length > 0).Select(d => (d.Url, p))).GroupBy(x => x.Url).ToDictionary(g => g.Key, g => g.First().p);
+        posts = (await metricool.Posts(account.ExternalId, from, to, tz, ct)).OrderByDescending(p => p.Date)
+            .Select(p => (object)new { p.Network, p.Text, link = p.Link.StartsWith("https://") ? p.Link : "", picture = p.Picture.StartsWith("https://") ? p.Picture : "", p.Date, p.Type, p.Metrics, studioPostId = byUrl.GetValueOrDefault(p.Link)?.Id, studioTitle = byUrl.GetValueOrDefault(p.Link)?.Title }).Take(100).ToArray();
+    }
+    catch (RuleException e) { errors.Add("Posts: " + e.Message); }
+    var best = new List<object>();
+    foreach (var n in networks.Where(n => n is "LinkedIn" or "Instagram" or "Facebook"))
+    {
+        try
+        {
+            var times = await metricool.BestTimes(account.ExternalId, MetricoolClient.Network(n), to.Date.AddDays(-28), to, tz, ct);
+            best.Add(new { network = n, top = times.Take(5).Select(t => new { day = AutopilotSettings.DayNames[Math.Clamp(t.Day == 0 ? 6 : t.Day - 1, 0, 6)], hour = t.Hour, value = t.Value }) });
+        }
+        catch (RuleException e) { errors.Add($"{n} best times: {e.Message}"); }
+    }
+    return new { brand = account.Name, networks, days = period, from = from.ToString("yyyy-MM-dd"), to = to.ToString("yyyy-MM-dd"), timeZone = tz, figures, posts, bestTimes = best, errors };
+});
 api.MapGet("/team", async (HttpContext ctx, MarketingDb db) => { Rules.Admin(ctx); return await db.Users.Include(x => x.Memberships).ToListAsync(); });
 api.MapPost("/team", async (UserInput input, HttpContext ctx, MarketingDb db, IPasswordHasher<TeamUser> hasher) =>
 {
@@ -600,6 +752,10 @@ public record PlanInput(string StartDate, int Weeks, int PostsPerWeek, string[] 
 public record PlanDate(string Date, string Platform, string Note = "");
 public record TransitionInput(string Action, int Version, DateTime? ScheduledAt = null, string Note = "");
 public record MetricoolInput(string BlogId);
+public record NetworksInput(string[] Networks, int Version);
+public record RegenerateInput(string Part, int Version);
+public record CreativeInput(string Headline, string Kicker = "", string Brief = "", string Style = "");
+public record AutopilotRunInput(int BrandId);
 public record MetricoolSettingsInput(string UserId, string Token = "");
 public record WebsiteInput(string BaseUrl, string ApiKey = "");
 public record BlogStatusInput(bool Live);

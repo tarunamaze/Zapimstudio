@@ -249,12 +249,66 @@ public class ContentService(IHttpClientFactory factory, OpenAiSettings ai, Marke
     public async Task<Asset> Image(Brand brand, string brief)
     {
         var openAi = Key("generate images. The template creative builder works without a key");
+        var bytes = await ImageBytes(openAi, $"Create a polished square marketing visual for {brand.Name}. Brand palette: {brand.Color}. Audience: {brand.Audience}. Art direction: {brief}. Do not invent product screenshots, certifications or statistics. No fake logos or customer endorsements.", "medium");
+        return await storage.Save(db, brand.Id, bytes, "ai-creative.jpg");
+    }
+    private async Task<byte[]> ImageBytes(OpenAiCredentials openAi, string prompt, string quality, CancellationToken ct = default)
+    {
         using var request = Request("images/generations", openAi);
-        request.Content = JsonContent.Create(new { model = openAi.ImageModel, prompt = $"Create a polished square marketing visual for {brand.Name}. Brand palette: {brand.Color}. Audience: {brand.Audience}. Art direction: {brief}. Do not invent product screenshots, certifications or statistics. No fake logos or customer endorsements.", size = "1024x1024", quality = "medium", output_format = "jpeg", n = 1 });
-        using var response = await factory.CreateClient("external").SendAsync(request);
+        request.Content = JsonContent.Create(new { model = openAi.ImageModel, prompt = prompt[..Math.Min(prompt.Length, 30000)], size = "1024x1024", quality, output_format = "jpeg", n = 1 });
+        using var response = await factory.CreateClient("external").SendAsync(request, ct);
         Rules.Require(response.IsSuccessStatusCode, $"Image generation failed ({(int)response.StatusCode}). Check your AI model access and quota.", 502);
-        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
-        return await storage.Save(db, brand.Id, Convert.FromBase64String(doc.RootElement.GetProperty("data")[0].GetProperty("b64_json").GetString()!), "ai-creative.jpg");
+        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+        return Convert.FromBase64String(doc.RootElement.GetProperty("data")[0].GetProperty("b64_json").GetString()!);
+    }
+
+    // What one premium image costs on OpenAI (gpt-image-1, 1024×1024, high quality), used for the monthly budget.
+    public const decimal PremiumImageCost = 0.17m;
+
+    // A finished premium creative: AI artwork in the brand's world with the headline, eyebrow, logo and website set
+    // on top as real text (style "art"); a realistic photo with no text ("photo"); or a design drawn entirely by the AI ("ai").
+    public async Task<Asset> PremiumCreative(Brand brand, string headline, string kicker, string direction, string style = "art", string lookNotes = "", bool logo = true, CancellationToken ct = default)
+    {
+        var openAi = Key("make premium creatives");
+        var palette = $"Brand colour {brand.Color}, deep blues, violet and pink accents, clean modern light.";
+        var look = lookNotes.Trim().Length > 0 ? $" Also: {lookNotes.Trim()}." : "";
+        var prompt = style switch
+        {
+            "photo" => $"A realistic, high-end editorial photograph for {brand.Name} ({brand.Audience}). Scene: {direction}. Natural light, shallow depth of field, premium magazine quality. No text, letters, numbers, logos or screens with readable words.{look}",
+            "ai" => $"A premium square social media advertisement for {brand.Name}. Headline printed exactly as: \"{headline}\". Small eyebrow text: \"{kicker}\". Visual idea: {direction}. {palette} Bold modern typography, generous spacing, polished agency-quality layout. Spell every word exactly as given; add no other text, no fake logos, no statistics.{look}",
+            _ => $"Premium abstract-meets-real 3D artwork for a {brand.Name} social post about: {direction}. {palette} Glossy depth, soft gradients, light rays, elegant composition, agency-quality key visual. Keep the lower half calmer and darker so a headline can sit there. Absolutely no text, letters, numbers, logos, watermarks or UI with readable words.{look}",
+        };
+        var art = await ImageBytes(openAi, prompt, "high", ct);
+        byte[] final = art;
+        if (style == "art")
+        {
+            var logoBytes = logo && brand.LogoAssetId.Length > 0 && File.Exists(storage.AssetPath(brand.LogoAssetId)) ? await File.ReadAllBytesAsync(storage.AssetPath(brand.LogoAssetId), ct) : null;
+            final = Creative.Compose(art, logoBytes, brand.Name, brand.Color, brand.Website, headline, kicker);
+        }
+        return await storage.Save(db, brand.Id, final, "premium-creative.jpg");
+    }
+
+    // One Autopilot post on a chosen topic: a single caption for all the networks it goes to, plus the creative's words and art direction.
+    public async Task<(string Title, string Caption, string Headline, string Kicker, string Direction)> AutopilotCopy(Brand brand, string topic, string[] networks, DateTime localTime, AutopilotConfig config, CancellationToken ct = default)
+    {
+        var openAi = Key("run Autopilot");
+        var schema = new
+        {
+            type = "object", additionalProperties = false, required = new[] { "title", "caption", "creativeHeadline", "kicker", "artDirection" },
+            properties = new { title = new { type = "string" }, caption = new { type = "string" }, creativeHeadline = new { type = "string" }, kicker = new { type = "string" }, artDirection = new { type = "string" } }
+        };
+        var tags = config.FixedTags.Trim();
+        var r = await Ask(openAi, Direction.Replace("Use at most 4 relevant hashtags.", "") +
+            $" Write one social post on the given topic that will be published unchanged on all of these networks at once: {string.Join(", ", networks)}. Keep it under 2,000 characters and make it read naturally on each of them. " +
+            $"Write in {config.Language}. End with exactly {config.Hashtags} relevant hashtags{(tags.Length > 0 ? $", always including {tags}" : "")}. You may include the most relevant link from the brand description once (Studio turns it into 'link in bio' on Instagram). " +
+            "creativeHeadline: under 60 characters, the single idea of the post, no hashtags. kicker: 2-4 word uppercase eyebrow. title: a short internal name. " +
+            "artDirection: one or two sentences describing a striking visual metaphor for the topic, for an illustrator (no text in the image). Mention a festival or special day only when it genuinely falls on the post's date.",
+            new { brand.Name, brand.Description, brand.Tone, brand.Audience, brand.Website, topic, toneNotes = config.ToneNotes, postDate = localTime.ToString("dddd d MMMM yyyy HH:mm", CultureInfo.InvariantCulture), recentPostTitles = await RecentTitles(brand.Id) },
+            "autopilot_post", schema);
+        var caption = Text(r, "caption", 2200);
+        Rules.Require(caption.Length > 20, "The AI did not return a usable post. It will try again on the next run.", 502);
+        var headline = Text(r, "creativeHeadline", 90);
+        return (Text(r, "title", 160) is { Length: > 0 } t ? t : headline, caption, headline, Text(r, "kicker", 40).ToUpperInvariant(), Text(r, "artDirection", 800) is { Length: > 0 } a ? a : topic);
     }
     private HttpRequestMessage Request(string path, OpenAiCredentials openAi)
     {

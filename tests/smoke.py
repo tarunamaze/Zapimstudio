@@ -73,6 +73,9 @@ class Client:
         assert response.code == expected, f"upload {path}: expected {expected}, got {response.code}: {raw[:300]}"
         return json.loads(raw) if raw else {}
 
+    def raw(self, path):
+        return self.opener.open(urllib.request.Request(BASE + path), timeout=10).read()
+
     def session(self):
         s = self.call("/api/session")
         self.token = s["csrfToken"]
@@ -103,11 +106,28 @@ def brand(name):
 
 
 WEBSITE_KEY = "test-website-key-0123456789abcdefghij"
+# A 64×64 JPEG standing in for OpenAI's generated artwork.
+TINY_JPEG = "/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCABAAEADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD4ahhq7DDRDDV6GHpxX7dOZ71GiEMPTirsMNEMNXYYa4JzPapUghhq7FFRFFV6GGuCcz2qNEIYauww0Qw1ehhrgnM9qjRPL4YenFXYYaIYauww1705nxdKkEMNXYoqIoqvQw1wTme1RohDDV2GGiGGr0MNcE5ntUaIQw1dhhohhq9DDivPnM9qjRPLoYauxRURRVehhr35zPi6NEIYauww0Qw1ehhrgnM9qjRCGGrsMNEMNXoYcV585ntUaIQw4q7DDRDDV2GGuCcz2qVI8vhhq7DDRDDV6GGvfnM+Lo0Qhhq7DDRDDV6GHFefOZ7VGiEMOKuww0Qw1dhhrgnM9qlSCGGr0MNEMNXYYenFcE5ntUaJ/9k="
+
+
+def jpeg_size(data):
+    """Width and height from a JPEG's frame header."""
+    i = 2
+    while i < len(data):
+        marker, length = data[i + 1], int.from_bytes(data[i + 2:i + 4], "big")
+        if marker in (0xC0, 0xC1, 0xC2):
+            return int.from_bytes(data[i + 7:i + 9], "big"), int.from_bytes(data[i + 5:i + 7], "big")
+        i += 2 + length
+    return None
 
 
 class FakeMetricool(http.server.BaseHTTPRequestHandler):
     """Stands in for app.metricool.com: one brand (4242) with LinkedIn and Facebook connected. Records every request."""
     requests = []
+    autopilot_topics = []
+    next_id = 99
+    networks = {}
+    failed_once = False
 
     def handle_one(self):
         if self.headers.get("Transfer-Encoding") == "chunked":
@@ -203,18 +223,43 @@ class FakeMetricool(http.server.BaseHTTPRequestHandler):
                     dict(post, date=str(start + datetime.timedelta(days=30)), platform="LinkedIn")]}
             elif request["text"]["format"]["name"] == "carousel":
                 result = {"title": "Five steps", "caption": "Swipe through.", "slides": [{"headline": f"Step {n}", "body": "Do this."} for n in range(1, 6)]}
+            elif request["text"]["format"]["name"] == "autopilot_post":
+                FakeMetricool.autopilot_topics.append(data["topic"])
+                result = {"title": f"About {data['topic']}", "caption": "Calls that sound human. See https://example.com/voice\n\n#VoiceAI #Zapim #CX #AI #Calls", "creativeHeadline": "Calls that sound human", "kicker": "voice ai", "artDirection": "A glowing sound wave over a city."}
             elif request["text"]["format"]["name"] == "seo_article":
                 result = {"title": "AI voice agents for collections", "metaDescription": "How AI voice agents help lenders collect on time.", "slug": "AI Voice Agents: Collections!", "primaryKeyword": "ai voice agent",
                           "secondaryKeywords": ["collections", "nbfc"], "body": "## Why it matters\n\n" + "Lenders call borrowers every day. " * 40, "faq": [{"question": "Is it multilingual?", "answer": "Yes."}]}
             else:
                 result = {"title": "Picked by AI", "caption": "A caption.", "creativeHeadline": "One platform", "kicker": "every channel", "layout": "none", "imagePrompt": "An office.", "time": "18:00", "rationale": "Evening reach."}
             return self.reply(200, {"output": [{"type": "message", "content": [{"type": "output_text", "text": json.dumps(result)}]}]})
+        if self.path == "/images/generations" and self.command == "POST":
+            if self.headers.get("Authorization") != "Bearer test-openai-key-0123456789":
+                return self.reply(401, {})
+            return self.reply(200, {"data": [{"b64_json": TINY_JPEG}]})
         if self.headers.get("X-Mc-Auth") != "test-metricool-token":
             return self.reply(401, {})
         if self.path.startswith("/admin/simpleProfiles?"):
             return self.reply(200, [{"id": 4242, "label": "Zapim in Metricool", "linkedinCompany": "zapim", "facebookPageId": "123", "instagram": None}])
         if self.path.startswith("/v2/scheduler/posts?") and self.command == "POST":
-            return self.reply(200, {"data": {"id": 99}})
+            network = parsed["providers"][0]["network"]
+            # A post whose text contains FAIL-ONCE is rejected once on Facebook, to exercise retrying one network.
+            if "FAIL-ONCE" in parsed["text"] and network == "facebook" and not FakeMetricool.failed_once:
+                FakeMetricool.failed_once = True
+                return self.reply(500, {})
+            FakeMetricool.next_id += 1
+            FakeMetricool.networks[FakeMetricool.next_id] = network
+            return self.reply(200, {"data": {"id": FakeMetricool.next_id}})
+        if (m := re.match(r"/v2/scheduler/posts/(\d+)\?", self.path)) and self.command == "GET":
+            pid = int(m.group(1))
+            return self.reply(200, {"data": {"id": pid, "providers": [{"network": FakeMetricool.networks.get(pid, "linkedin"), "status": "PUBLISHED", "publicUrl": f"https://www.linkedin.com/feed/update/urn:li:activity:{pid}"}]}})
+        if self.path.startswith("/v2/analytics/brand-summary/posts?"):
+            return self.reply(200, {"data": [{"id": "1", "network": "linkedin", "text": "Read our guide", "link": "https://www.linkedin.com/feed/update/urn:li:activity:100", "picture": "https://example.com/p.jpg",
+                                              "publicationDate": {"dateTime": "2026-11-20T10:00:00", "timezone": "UTC"}, "type": "image", "metrics": {"impressions": 1200, "likes": 31, "comments": 4}}]})
+        if self.path.startswith("/v2/analytics/timelines?"):
+            metric = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)["metric"][0]
+            return self.reply(200, {"data": [{"metric": metric, "values": [{"dateTime": "2026-11-01T00:00:00", "value": 100}, {"dateTime": "2026-11-02T00:00:00", "value": 105}], "aggregate": {"aggregation": "SUM", "value": 205}}]})
+        if self.path.startswith("/v2/scheduler/besttimes/"):
+            return self.reply(200, {"data": [{"dayOfWeek": 1, "bestTimesByHour": [{"hourOfDay": 10, "value": 80}, {"hourOfDay": 17, "value": 60}]}]})
         self.reply(404, {})
 
     do_GET = do_POST = do_DELETE = handle_one
@@ -237,7 +282,8 @@ def main():
         metricool = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeMetricool)
         threading.Thread(target=metricool.serve_forever, daemon=True).start()
         env = dict(os.environ, ASPNETCORE_ENVIRONMENT="Development", ASPNETCORE_URLS=BASE, StoragePath=tmp, Publishing__Enabled="false", AI__ApiKey="", Bootstrap__Email="", Bootstrap__Password="", Logging__LogLevel__Default="Warning",
-                   Metricool__BaseUrl=f"http://127.0.0.1:{metricool.server_port}", AI__BaseUrl=f"http://127.0.0.1:{metricool.server_port}", Metricool__UserToken="test-metricool-token", Metricool__UserId="777")
+                   Metricool__BaseUrl=f"http://127.0.0.1:{metricool.server_port}", AI__BaseUrl=f"http://127.0.0.1:{metricool.server_port}", Metricool__UserToken="test-metricool-token", Metricool__UserId="777",
+                   Autopilot__IntervalSeconds="1", Autopilot__LiveCheckSeconds="2")
         if SQLSERVER:
             assert SQLCMD, "TEST_SQLCMD is required with TEST_SQLSERVER"
             env["ConnectionStrings__SqlServer"] = f"{SQLSERVER.rstrip(';')};Database={DATABASE}"
@@ -392,6 +438,82 @@ def main():
             check(mapped["account"]["name"] == "Zapim in Metricool" and mapped["networks"] == ["LinkedIn", "Facebook"], "Mapping reads the Metricool brand and its connected networks")
             check(admin.call(f'/api/brands/{a["id"]}/metricool')["account"] is None, "Metricool mapping is per brand")
             check(all(r["auth"] == "test-metricool-token" and "blogId=4242" in r["path"] and "userId=777" in r["path"] for r in FakeMetricool.requests if "4242" in r["path"]), "Metricool calls carry the token header, userId and blogId")
+
+            # Posts for several networks at once.
+            multi = admin.call(f'/api/brands/{b["id"]}/posts', "POST", dict(payload, title="Everywhere", platform="Facebook,LinkedIn"))
+            check(multi["platform"] == "LinkedIn,Facebook" and multi["networks"] == ["LinkedIn", "Facebook"], "A post can go to several networks, kept in a standard order")
+            admin.call(f'/api/brands/{b["id"]}/posts', "POST", dict(payload, platform="LinkedIn,LinkedIn"), expected=400)
+            admin.call(f'/api/brands/{b["id"]}/posts', "POST", dict(payload, platform="LinkedIn,Myspace"), expected=400)
+            admin.call(f'/api/brands/{b["id"]}/posts', "POST", dict(payload, platform="LinkedIn,Instagram", caption="x" * 2201), expected=400)
+            check(admin.call(f'/api/brands/{b["id"]}/posts', "POST", dict(payload, title="Long with Google", platform="LinkedIn,Google", caption="x" * 2000))["platform"] == "LinkedIn,Google", "Captions fit every chosen network; Google gets a shortened copy when sent with others")
+            reviewer.call(f'/api/posts/{post["id"]}/transition', "POST", {"action": "publish", "version": next(x for x in reviewer.call("/api/posts") if x["id"] == post["id"])["version"]}, expected=403)
+            check(True, "Only administrators can post a draft immediately")
+
+            # Autopilot: settings, a run that fills the posting slots with premium creatives, approval and regeneration.
+            admin.call("/api/settings/openai", "PUT", {"apiKey": "test-openai-key-0123456789"})
+            status = admin.call("/api/autopilot")
+            check(not status["saved"] and status["config"]["paused"] and status["config"]["times"] == ["10:00", "17:00"] and status["config"]["networkMode"] == "all", "Autopilot starts paused with the agreed defaults")
+            editor.call("/api/autopilot", expected=403)
+            reviewer.call("/api/autopilot", "PUT", status["config"], expected=403)
+            check(True, "Only administrators change Autopilot; approvers can see it")
+            config = dict(status["config"], brandIds=[b["id"]], days=["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"], aheadDays=2, timeZone="UTC", themes=["Voice AI agents", "RCS messaging", "WhatsApp Business API"], noRepeatDays=7)
+            admin.call("/api/autopilot", "PUT", dict(config, times=["25:00"]), expected=400)
+            admin.call("/api/autopilot", "PUT", dict(config, brandIds=[99999]), expected=400)
+            admin.call("/api/autopilot", "PUT", dict(config, timeZone="Mars/Olympus"), expected=400)
+            check(True, "Autopilot settings are validated")
+            saved_ap = admin.call("/api/autopilot", "PUT", config)
+            check(saved_ap["saved"] and saved_ap["config"]["brandIds"] == [b["id"]] and saved_ap["config"]["paused"], "Autopilot settings are saved")
+            editor.call("/api/autopilot/run", "POST", {"brandId": b["id"]}, expected=403)
+            admin.call("/api/autopilot/run", "POST", {"brandId": b["id"]})
+            for _ in range(120):
+                auto = [p for p in admin.call("/api/posts") if p["brandId"] == b["id"] and p["autopilot"]]
+                if auto and not admin.call("/api/autopilot")["running"]:
+                    break
+                time.sleep(.5)
+            now = datetime.datetime.now(datetime.timezone.utc)
+            slots = sorted(p["scheduledAt"] for p in auto)
+            assert auto, "Autopilot created nothing: " + admin.call("/api/autopilot")["message"]
+            check(len(auto) >= 2 and all(p["status"] == "InReview" and p["platform"] == "LinkedIn,Facebook" and p["assetId"] for p in auto), "Autopilot writes posts for every connected network, with a creative, waiting for approval")
+            check(len(set(slots)) == len(slots) and all(s[11:16] in ("10:00", "17:00") for s in slots), "Each Autopilot post takes its own posting slot")
+            check(not any(p["autopilot"] for p in admin.call("/api/posts") if p["brandId"] != b["id"]), "Starter drafts and people's posts are never mistaken for Autopilot posts")
+            check(all(now + datetime.timedelta(minutes=59) < datetime.datetime.fromisoformat(s.rstrip("Z") + "+00:00") < now + datetime.timedelta(days=2, minutes=1) for s in slots), "Autopilot fills only the days it is set to keep ready")
+            image = admin.raw(f'/api/assets/{auto[0]["assetId"]}')
+            check(image[:3] == b"\xff\xd8\xff" and jpeg_size(image) == (1080, 1080), "Premium creatives are composed on the server as 1080×1080 JPEGs")
+            check(len(set(FakeMetricool.autopilot_topics[:3])) == min(3, len(auto)), "Autopilot rotates topics instead of repeating one")
+            spent = admin.call("/api/autopilot")
+            check(abs(spent["spentThisMonth"] - 0.17 * len(auto)) < 0.001 and "wrote" in spent["message"], "Image spending is counted against the monthly budget")
+            before = len(auto)
+            admin.call("/api/autopilot/run", "POST", {"brandId": b["id"]})
+            for _ in range(60):
+                if not admin.call("/api/autopilot")["running"]:
+                    break
+                time.sleep(.5)
+            check(len([p for p in admin.call("/api/posts") if p["brandId"] == b["id"] and p["autopilot"]]) == before and "already has a post" in admin.call("/api/autopilot")["message"], "A second run leaves filled slots alone")
+            first = auto[0]
+            first = admin.call(f'/api/posts/{first["id"]}/networks', "PUT", {"networks": ["LinkedIn"], "version": first["version"]})
+            check(first["platform"] == "LinkedIn" and first["status"] == "InReview", "The approver can untick a network without resetting the review")
+            admin.call("/api/autopilot", "PUT", dict(config, monthlyBudget=0))
+            admin.call(f'/api/posts/{first["id"]}/regenerate', "POST", {"part": "image", "version": first["version"]}, expected=400)
+            check(True, "No image is generated beyond the monthly budget")
+            admin.call("/api/autopilot", "PUT", config)
+            old_asset = first["assetId"]
+            first = admin.call(f'/api/posts/{first["id"]}/regenerate', "POST", {"part": "image", "version": first["version"]})
+            check(first["assetId"] != old_asset and first["status"] == "InReview", "An approver can ask for a new premium image")
+            edited = admin.call(f'/api/posts/{auto[1]["id"]}', "PUT", {"title": auto[1]["title"], "platform": auto[1]["platform"], "caption": "Edited by the approver.", "assetId": auto[1]["assetId"], "version": auto[1]["version"]})
+            check(edited["status"] == "InReview" and edited["scheduledAt"] == auto[1]["scheduledAt"], "An approver's edit keeps the post in review and in its slot")
+            first = admin.call(f'/api/posts/{first["id"]}/transition', "POST", {"action": "approve", "version": first["version"]})
+            check(first["status"] == "Approved", "With publishing off, an approved Autopilot post waits for publishing to be turned on")
+            creative = admin.call(f'/api/brands/{b["id"]}/creative', "POST", {"headline": "Every channel, one inbox", "kicker": "omnichannel"})
+            check(creative["contentType"] == "image/jpeg" and jpeg_size(admin.raw(f'/api/assets/{creative["id"]}')) == (1080, 1080), "Hand-written posts can get a premium creative too")
+
+            # Analytics from Metricool.
+            stats = admin.call(f'/api/brands/{b["id"]}/analytics?days=30')
+            check(any(f["network"] == "LinkedIn" and f["label"] == "Followers" and f["value"] == 105 for f in stats["figures"]) and stats["posts"][0]["metrics"]["impressions"] == 1200, "Analytics show Metricool figures and published posts with their metrics")
+            check(stats["bestTimes"] and stats["bestTimes"][0]["top"][0] == {"day": "Mon", "hour": 10, "value": 80}, "Analytics show Metricool's best times to post")
+            admin.call(f'/api/brands/{a["id"]}/analytics', expected=400)
+            editor.call(f'/api/brands/{b["id"]}/analytics', expected=404)
+            check(True, "Analytics need a Metricool mapping and access to the brand")
+            fail_once = admin.call(f'/api/brands/{b["id"]}/posts', "POST", dict(payload, title="Retry me", platform="LinkedIn,Facebook", caption="FAIL-ONCE on Facebook. #Zapim https://example.com/x"))
             site = f"http://127.0.0.1:{metricool.server_port}"
             editor.call("/api/websites", expected=403)
             editor.call(f'/api/brands/{a["id"]}/website', "PUT", {"baseUrl": site, "apiKey": WEBSITE_KEY}, expected=403)
@@ -520,11 +642,13 @@ def main():
             sql(tmp, f"UPDATE Posts SET Status='Scheduled', ScheduledAt={minutes_ago(180)} WHERE Id={stale['id']}")
             sql(tmp, f"UPDATE Posts SET Status='Scheduled', ScheduledAt={minutes_ago(1)} WHERE Id={unverified['id']}")
             sql(tmp, f"UPDATE Posts SET Status='Scheduled', ScheduledAt={minutes_ago(1)} WHERE Id={via_metricool['id']}")
+            sql(tmp, f"UPDATE Posts SET Status='Scheduled', ScheduledAt={minutes_ago(1)} WHERE Id IN ({multi['id']}, {fail_once['id']})")
             sql(tmp, "UPDATE Brands SET Description='Business communication through WhatsApp, SMS, RCS, voice and email. Campaigns, support and transactional messaging in one platform.', Color='#087f76' WHERE Name='Zapim'")
             sql(tmp, "UPDATE Brands SET Description='Edited by the team.' WHERE Name='Brand A'")
             process.terminate()
             process.wait(timeout=10)
             env["Publishing__Enabled"] = "true"
+            env["PublicBaseUrl"] = "https://studio.example.test"
             process = start()
             persisted = Client()
             persisted.login("admin@example.com")
@@ -536,16 +660,48 @@ def main():
             check("Vesper Telecom" not in upgraded and "Vesper" in upgraded and sum(1 for x in upgraded.values() if "welcoinfotech" in x["website"]) == 1, "Preset brands are created once and never recreated after a rename")
             for _ in range(60):
                 posts = {p["id"]: p for p in persisted.call("/api/posts")}
-                if all(posts[x["id"]]["status"] not in ("Scheduled", "Publishing") for x in (stale, unverified, via_metricool)):
+                if all(posts[x["id"]]["status"] not in ("Scheduled", "Publishing") for x in (stale, unverified, via_metricool, multi, fail_once)):
                     break
                 time.sleep(.5)
             check(posts[stale["id"]]["status"] == "NeedsAttention" and "Nothing was sent" in posts[stale["id"]]["error"], "Overdue scheduled posts are not published late")
             check(posts[unverified["id"]]["status"] == "NeedsAttention" and "not been verified" in posts[unverified["id"]]["error"], "Unverified account tokens are never used to publish")
             sent = posts[via_metricool["id"]]
-            check(sent["status"] == "Published" and sent["remoteId"] == "metricool:99", "A due post for a mapped brand is handed to Metricool")
+            check(sent["status"] == "Published" and sent["deliveries"]["LinkedIn"]["state"] in ("sent", "live") and sent["deliveries"]["LinkedIn"]["id"].startswith("metricool:"), "A due post for a mapped brand is handed to Metricool")
             created = [r for r in FakeMetricool.requests if r["method"] == "POST" and r["path"].startswith("/v2/scheduler/posts")]
-            check(len(created) == 1 and created[0]["body"]["providers"] == [{"network": "linkedin"}] and created[0]["body"]["autoPublish"] is True, "Metricool receives the post's network")
-            check(created[0]["body"]["text"] == "Read https://example.com/demo?utm_source=linkedin&utm_medium=social&utm_campaign=via-metricool, then https://www.example.com/a?x=1&utm_source=linkedin&utm_medium=social&utm_campaign=via-metricool#top and https://other.org/x", "Links to the brand's site get UTM tags when sent; other links are untouched")
+            mine = [r for r in created if r["body"]["text"].startswith("Read https://example.com/demo")]
+            check(len(mine) == 1 and mine[0]["body"]["providers"] == [{"network": "linkedin"}] and mine[0]["body"]["autoPublish"] is True, "Metricool receives the post's network")
+            everywhere = posts[multi["id"]]
+            check(everywhere["status"] == "Published" and set(everywhere["deliveries"]) == {"LinkedIn", "Facebook"} and sorted(r["body"]["providers"][0]["network"] for r in created if r["body"]["text"] == payload["caption"]) == ["facebook", "linkedin"], "One approved post goes to each of its networks")
+            partial = posts[fail_once["id"]]
+            check(partial["status"] == "NeedsAttention" and partial["deliveries"]["LinkedIn"]["state"] in ("sent", "live") and partial["deliveries"]["Facebook"]["state"] == "failed" and "Facebook" in partial["error"], "When one network fails, the others still go out and the failure is shown per network")
+            check(all("https://example.com/x?utm_source=" in r["body"]["text"] and "#Zapim" in r["body"]["text"] for r in created if "FAIL-ONCE" in r["body"]["text"]), "LinkedIn and Facebook keep the caption's links (with UTM tags) and hashtags")
+            persisted.call(f'/api/posts/{fail_once["id"]}/transition', "POST", {"action": "retry", "version": partial["version"]})
+            for _ in range(60):
+                partial = next(p for p in persisted.call("/api/posts") if p["id"] == fail_once["id"])
+                if partial["status"] not in ("Scheduled", "Publishing"):
+                    break
+                time.sleep(.5)
+            retried = [r["body"]["providers"][0]["network"] for r in FakeMetricool.requests if r["method"] == "POST" and r["path"].startswith("/v2/scheduler/posts") and "FAIL-ONCE" in r["body"]["text"]]
+            check(partial["status"] == "Published" and sorted(retried) == ["facebook", "facebook", "linkedin"], "Retrying resends only the network that failed")
+            for _ in range(40):
+                sent = next(p for p in persisted.call("/api/posts") if p["id"] == via_metricool["id"])
+                if sent["deliveries"]["LinkedIn"]["state"] == "live":
+                    break
+                time.sleep(.5)
+            check(sent["deliveries"]["LinkedIn"]["state"] == "live" and sent["deliveries"]["LinkedIn"]["url"].startswith("https://www.linkedin.com/"), "Studio confirms with Metricool that a post went live, with its link")
+            for _ in range(40):
+                booked = next(p for p in persisted.call("/api/posts") if p["id"] == first["id"])
+                if booked["status"] == "Scheduled":
+                    break
+                time.sleep(.5)
+            check(booked["status"] == "Scheduled" and booked["scheduledAt"] == first["scheduledAt"], "Once publishing is on, an approved Autopilot post is booked into its own slot")
+            waiting = next(p for p in persisted.call("/api/posts") if p["id"] == auto[1]["id"])
+            waiting = persisted.call(f'/api/posts/{waiting["id"]}/transition', "POST", {"action": "approve", "version": waiting["version"]})
+            check(waiting["status"] == "Scheduled" and waiting["scheduledAt"] == auto[1]["scheduledAt"], "Approving an Autopilot post schedules it for its slot straight away")
+            now_post = persisted.call(f'/api/brands/{b["id"]}/posts', "POST", dict(payload, title="Right now", platform="LinkedIn", caption="Posted immediately."))
+            now_post = persisted.call(f'/api/posts/{now_post["id"]}/transition', "POST", {"action": "publish", "version": now_post["version"]})
+            check(now_post["status"] == "Scheduled" and now_post["approvedBy"], "An administrator can post a draft immediately")
+            check(mine[0]["body"]["text"] == "Read https://example.com/demo?utm_source=linkedin&utm_medium=social&utm_campaign=via-metricool, then https://www.example.com/a?x=1&utm_source=linkedin&utm_medium=social&utm_campaign=via-metricool#top and https://other.org/x", "Links to the brand's site get UTM tags when sent; other links are untouched")
             check(any(x["caption"] == tracked for x in persisted.call("/api/posts")), "The stored caption stays clean")
             instagram = persisted.call(f'/api/brands/{b["id"]}/posts', "POST", dict(payload, title="Instagram via Metricool", platform="Instagram", caption="Caption"))
             instagram = persisted.call(f'/api/posts/{instagram["id"]}/transition', "POST", {"action": "review", "version": instagram["version"]})

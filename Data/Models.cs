@@ -1,5 +1,6 @@
 using System.ComponentModel.DataAnnotations.Schema;
 using Microsoft.EntityFrameworkCore;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace Zapim.Marketing;
@@ -52,6 +53,24 @@ public class Post
     public string Error { get; set; } = "";
     // The creative's type (image or PDF carousel), filled in for listings; not stored.
     [NotMapped] public string AssetType { get; set; } = "";
+    // A post can go to several networks at once: Platform holds them comma-separated ("LinkedIn,Instagram").
+    [NotMapped] public string[] Networks => Platform.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    // Per-network delivery results, kept as JSON in RemoteId (older posts hold a single remote ID there).
+    [NotMapped] public Dictionary<string, Delivery> Deliveries => Delivery.Read(this);
+    // Autopilot posts are created by the system: CreatedBy is -1 (0 is used by the starter drafts).
+    [NotMapped] public bool Autopilot => CreatedBy == AutopilotUser;
+    public const int AutopilotUser = -1;
+}
+// State: sent (handed to the network or Metricool), live (confirmed published), failed, unknown (interrupted; check the profile).
+public record Delivery(string State, string Id = "", string Url = "", string Error = "", DateTime? At = null)
+{
+    public static Dictionary<string, Delivery> Read(Post p)
+    {
+        if (p.RemoteId.StartsWith('{'))
+            try { return JsonSerializer.Deserialize<Dictionary<string, Delivery>>(p.RemoteId) ?? []; } catch (JsonException) { return []; }
+        return p.RemoteId.Length > 0 && p.Networks.Length > 0 ? new() { [p.Networks[0]] = new("sent", p.RemoteId, "", "", p.PublishedAt) } : [];
+    }
+    public static string Write(Dictionary<string, Delivery> d) => JsonSerializer.Serialize(d);
 }
 public class SocialAccount
 {

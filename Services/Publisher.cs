@@ -12,6 +12,22 @@ public class Publisher(IHttpClientFactory factory, IDataProtectionProvider prote
         if (metricool.Configured && await db.Accounts.SingleOrDefaultAsync(x => x.BrandId == brandId && x.Platform == MetricoolClient.Platform, ct) is { } mapped) return mapped;
         return await db.Accounts.SingleOrDefaultAsync(x => x.BrandId == brandId && x.Platform == platform, ct);
     }
+    // Everything a post needs before it can be scheduled for a time, checked for each of its networks.
+    public static async Task CheckReady(MarketingDb db, MetricoolSettings settings, MetricoolClient metricool, IConfiguration config, Post post, DateTime when, CancellationToken ct = default)
+    {
+        Rules.Require(config.GetValue<bool>("Publishing:Enabled"), "Live publishing is disabled. Enable Publishing__Enabled on the server after configuring accounts.");
+        var asset = post.AssetId.Length > 0 ? await db.Assets.FindAsync([post.AssetId], ct) : null;
+        MetricoolBrand? remote = null;
+        foreach (var network in post.Networks)
+        {
+            var account = await Destination(db, settings, post.BrandId, network, ct);
+            Rules.Require(account is not null && account.VerifiedAt.HasValue && account.ExpiresAt > when, "Map this brand to Metricool, or connect and verify an account with a token valid through the publish time.");
+            var viaMetricool = account!.Platform == MetricoolClient.Platform;
+            if (viaMetricool) { remote ??= await metricool.Brand(account.ExternalId, ct); Rules.Require(remote.Networks.Contains(network), $"Connect {network} to the Metricool brand '{account.Name}' first, or untick it for this post."); }
+            Rules.Require(network != "Instagram" || asset?.ContentType == "image/jpeg", "Instagram requires a JPEG image. Use the creative builder or upload a JPEG.");
+            if (asset is not null && (viaMetricool || network is "Instagram" or "Facebook")) Rules.Require(Rules.PublicUrl(config), $"Configure an HTTPS PublicBaseUrl so {(viaMetricool ? "Metricool" : "Meta")} can retrieve the creative.");
+        }
+    }
     private HttpClient Client => factory.CreateClient("external");
     private string Token(SocialAccount a) => protection.CreateProtector("social-tokens-v1").Unprotect(a.ProtectedToken);
     private string Graph => $"https://graph.facebook.com/{config["Publishing:MetaVersion"]}";
@@ -41,6 +57,30 @@ public class Publisher(IHttpClientFactory factory, IDataProtectionProvider prote
         using var result = await Json(Request(HttpMethod.Get, url, a, a.Platform == "LinkedIn"));
         if (a.Platform == "LinkedIn" && a.ExternalId.StartsWith("urn:li:person:"))
             Rules.Require(result.RootElement.TryGetProperty("sub", out var sub) && sub.GetString() == a.ExternalId.Split(':').Last(), "The LinkedIn token does not match this member URN.");
+    }
+    // Sends the post to each of its networks that hasn't received it yet (a retry skips the ones already sent).
+    // Returns the deliveries; the post's status is set by the caller.
+    public async Task<Dictionary<string, Delivery>> PublishAll(Post post, MetricoolSettings settings, CancellationToken ct)
+    {
+        var deliveries = post.Deliveries;
+        foreach (var network in post.Networks)
+        {
+            if (deliveries.TryGetValue(network, out var done) && done.State is "sent" or "live") continue;
+            try
+            {
+                var account = await Destination(db, settings, post.BrandId, network, ct) ?? throw new RuleException($"{network} is not connected for this brand.");
+                var single = new Post { Id = post.Id, BrandId = post.BrandId, Title = post.Title, Platform = network, Caption = Rules.NetworkCaption(post.Caption, network), AssetId = post.AssetId };
+                deliveries[network] = new Delivery("sent", await Publish(single, account, ct), "", "", DateTime.UtcNow);
+            }
+            catch (Exception e) when (!ct.IsCancellationRequested)
+            {
+                deliveries[network] = new Delivery("failed", "", "", e is RuleException ? e.Message : "Delivery could not be confirmed. Check the profile before retrying.", DateTime.UtcNow);
+            }
+            // Saved after each network, so an interruption never loses what was already sent.
+            post.RemoteId = Delivery.Write(deliveries);
+            await db.SaveChangesAsync(ct);
+        }
+        return deliveries;
     }
     public async Task<string> Publish(Post post, SocialAccount a, CancellationToken ct)
     {
@@ -142,21 +182,17 @@ public class PublishingWorker(IServiceScopeFactory scopes, IConfiguration config
                     }
                     var claimed = await db.Posts.Where(x => x.Id == p.Id && x.Status == "Scheduled" && x.Version == p.Version).ExecuteUpdateAsync(s => s.SetProperty(x => x.Status, "Publishing").SetProperty(x => x.Version, x => x.Version + 1).SetProperty(x => x.UpdatedAt, DateTime.UtcNow), stoppingToken);
                     if (claimed != 1) continue;
-                    var post = await db.Posts.FindAsync([p.Id], stoppingToken);
-                    try
-                    {
-                        var account = await Publisher.Destination(db, scope.ServiceProvider.GetRequiredService<MetricoolSettings>(), p.BrandId, p.Platform, stoppingToken) ?? throw new RuleException("Social account is disconnected.");
-                        post!.RemoteId = await scope.ServiceProvider.GetRequiredService<Publisher>().Publish(post, account, stoppingToken);
-                        post.Status = "Published"; post.PublishedAt = DateTime.UtcNow; post.Error = "";
-                    }
-                    catch (Exception e) when (!stoppingToken.IsCancellationRequested)
-                    {
-                        post!.Status = "NeedsAttention";
-                        post.Error = e is RuleException ? e.Message : "Delivery could not be confirmed. Check the social profile before creating a replacement draft.";
-                        logger.LogWarning("Post {Id} needs attention ({Type})", p.Id, e.GetType().Name);
-                    }
-                    post!.UpdatedAt = DateTime.UtcNow; post.Version++;
-                    db.Audit.Add(new AuditEntry { BrandId = post.BrandId, PostId = post.Id, Action = post.Status != "Published" ? "Delivery needs attention" : post.RemoteId.StartsWith("metricool:") ? $"Sent to Metricool for {post.Platform}" : "Published to " + post.Platform });
+                    var post = (await db.Posts.FindAsync([p.Id], stoppingToken))!;
+                    var deliveries = await scope.ServiceProvider.GetRequiredService<Publisher>().PublishAll(post, scope.ServiceProvider.GetRequiredService<MetricoolSettings>(), stoppingToken);
+                    var sent = post.Networks.Where(n => deliveries.GetValueOrDefault(n)?.State is "sent" or "live").ToArray();
+                    var failed = post.Networks.Except(sent).ToArray();
+                    post.Status = failed.Length == 0 ? "Published" : "NeedsAttention";
+                    if (sent.Length > 0) post.PublishedAt ??= DateTime.UtcNow;
+                    post.Error = string.Join(" ", failed.Select(n => $"{n}: {deliveries.GetValueOrDefault(n)?.Error ?? "not sent"}"));
+                    if (failed.Length > 0) logger.LogWarning("Post {Id} needs attention on {Networks}", p.Id, string.Join(", ", failed));
+                    post.UpdatedAt = DateTime.UtcNow; post.Version++;
+                    var via = deliveries.Values.Any(d => d.Id.StartsWith("metricool:")) ? "Sent to Metricool for " : "Published to ";
+                    db.Audit.Add(new AuditEntry { BrandId = post.BrandId, PostId = post.Id, Action = (sent.Length > 0 ? via + string.Join(", ", sent) : "Delivery needs attention") + (sent.Length > 0 && failed.Length > 0 ? "; failed on " + string.Join(", ", failed) : "") });
                     await db.SaveChangesAsync(stoppingToken);
                 }
             }

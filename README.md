@@ -13,7 +13,10 @@ An internal multi-brand marketing portal built with ASP.NET Core 10, EF Core (SQ
 - **LinkedIn carousels:** the AI writes 4-10 slides (hook, one idea per slide, call to action); each slide is drawn in the brand style at 1080×1350 and the set is saved as one PDF, published as a LinkedIn document (directly or through Metricool). Plans can propose carousels too.
 - **Google Business Profile** as a fourth channel, published through Metricool only (posts up to 1,500 characters, no hashtags).
 - **Link tracking:** when a post goes out, links to the brand's own website get `utm_source` (the channel), `utm_medium` (default `social`, set under Settings) and `utm_campaign` (the post title); the stored caption stays clean and links to other sites are never changed. It can be turned off under Settings.
-- Draft → In review → Approved → Scheduled → Published workflow, change requests and audit history. Editing resets approval. Optimistic concurrency prevents stale edits or approvals.
+- **Autopilot** (Settings → Autopilot): Studio writes posts on its own for the chosen brands, each with a premium creative (AI artwork with the headline, eyebrow, logo and website set on top as clean text, composed on the server at 1080×1080), into the brand's posting slots (posting times, days, time zone and dates to skip; kept filled a set number of days ahead, written once a day or on "Run now"). Topics rotate from a list without repeating within a set number of days; hashtags, language, tone and look notes are configurable, and a monthly image budget stops image generation when reached. Posts arrive in Approvals; approving one schedules it for its slot (or the next free one). Approvers can untick a network, edit, ask for a new image or rewrite the post.
+- **One post, every network:** a post can go to several networks at once (tick them in the studio). One caption is written for all and adapted when sent: Instagram gets "Link in bio" instead of links, Google Business gets it without hashtags and within 1,500 characters. The post window shows a realistic preview for each network, and after sending, each network's status (sent, live with a link, or failed). A failed network can be retried on its own. Administrators can also post immediately ("Post now"), after seeing the previews.
+- **Social analytics from Metricool** (Reports): followers, impressions, clicks and interactions per network with trends, best times to post, and published posts with their metrics (matched to Studio posts), for 7, 30 or 90 days. Studio also confirms with Metricool that each sent post went live.
+- Draft → In review → Approved → Scheduled → Published workflow, change requests and audit history. Editing resets approval (an approver editing a post under review keeps it in review). Optimistic concurrency prevents stale edits or approvals.
 - Monthly content calendar in the browser's local timezone, showing scheduled posts and planned drafts (dashed); server timestamps are UTC.
 - Durable scheduler and adapters for LinkedIn text/image posts, Facebook Page text/image posts and Instagram professional-account single-image posts.
 - Encrypted social tokens, account verification, expiry validation, publishing failure visibility and no automatic retry after uncertain delivery.
@@ -121,6 +124,7 @@ The initial schema is created with `EnsureCreated`. Schema changes need an expli
 ```bash
 dotnet build
 node --check wwwroot/app.js
+node --check wwwroot/autopilot.js
 python3 tests/smoke.py
 ```
 
@@ -130,7 +134,7 @@ The smoke suite creates a temporary database and runs the compiled application o
 
 - Single-image and text publishing only. Carousel/document/video publishing and campaign batch generation are not implemented.
 - Tokens are provisioned manually. OAuth app onboarding, refresh-token rotation, email invitations, password-reset email and SSO are not implemented.
-- Engagement/attribution data is not fetched. Reports cover portal workflow and confirmed publishing only.
+- Engagement data comes from Metricool only (brands mapped to Metricool); directly connected accounts have no analytics.
 - The app needs configured AI credentials and social app access before those external features can be tested end to end. No social posts were sent during development.
 - User-supplied JPEG/PNG signatures and file size are checked; a production media pipeline should additionally decode, normalize and strip metadata from uploaded images.
 - The interface follows zapim.com: royal blue `#0038C9`, the site's blue button gradient and violet-to-pink accent, Plus Jakarta Sans headings and Inter body text (self-hosted in `wwwroot/fonts`, SIL Open Font License). The starter Zapim brand is created with context written from zapim.com (`Services/ZapimContext.cs`), including the published figures the AI may quote; edit it under Brands at any time. Vesper Telecom and Welco Infotech are added the same way from their websites (`Services/BrandPresets.cs`): each is created once at startup if no brand with its website or name exists, and is never recreated or overwritten.

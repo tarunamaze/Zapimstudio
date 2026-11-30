@@ -30,9 +30,11 @@ locally), plain HTML/CSS/JS front end in `wwwroot` (no build step). See `README.
   One local-only commit ("Skip the self-hosted deploy job until ZAPIM_SITE_PATH is set") may not be on GitHub yet.
 
 ## Verifying changes
-- `dotnet build`, `node --check wwwroot/app.js`, `python3 tests/smoke.py` (73 checks). The smoke test runs the app on
-  a temporary SQLite database with a local stand-in server for Metricool and OpenAI; it never calls real services.
-- For UI checks, run the built dll with `AI__BaseUrl` pointing at a local stand-in for OpenAI and drive the browser.
+- `dotnet build`, `node --check wwwroot/app.js wwwroot/autopilot.js`, `python3 tests/smoke.py` (142 checks). The smoke
+  test runs the app on a temporary SQLite database with a local stand-in server for Metricool, OpenAI (text and images)
+  and a brand website; it never calls real services.
+- For UI checks, run the built dll with `AI__BaseUrl`/`Metricool__BaseUrl` pointing at a local stand-in (import
+  `FakeMetricool` from `tests/smoke.py` and serve it) and drive the browser.
 
 ## How things work (non-obvious)
 - Schema is created with `EnsureCreated`, which never alters existing tables: avoid schema changes. New data has gone
@@ -51,13 +53,36 @@ locally), plain HTML/CSS/JS front end in `wwwroot` (no build step). See `README.
 - UTM tags are added in `Publisher` when a post is sent (`Services/LinkTracking.cs`); stored captions stay clean.
 - Theme follows zapim.com: `#0038C9`, blue gradient buttons, violet-pink accents, Plus Jakarta Sans + Inter
   (self-hosted in `wwwroot/fonts`).
+- One post can go to several networks: `Post.Platform` is comma-separated ("LinkedIn,Instagram,Facebook"; `Post.Networks`).
+  One caption serves all; `Rules.NetworkCaption` (and `networkCaption` in `wwwroot/autopilot.js`, keep them in step)
+  adapts it per network when sent: Instagram links become "Link in bio", Google drops hashtags and is cut to 1,500.
+  Per-network results are JSON in `Post.RemoteId` (`Post.Deliveries`: sent / live / failed / unknown, Metricool id,
+  public link); older posts hold a single remote ID there. Metricool gets one scheduler post per network. "Retry"
+  resends only networks without sent/live.
+- Autopilot (`Services/Autopilot.cs`, Settings → Autopilot): a worker writes posts with premium creatives into each
+  enabled brand's free posting slots (days × times in the chosen time zone, `AheadDays` ahead) once a day at `WriteAt`,
+  or on "Run now", status InReview. Autopilot posts have `CreatedBy = -1` (`Post.AutopilotUser`; 0 is the starter
+  drafts) and keep their slot in `ScheduledAt`. Approving one books it into its slot (next free one if passed) when
+  publishing is on; otherwise the worker books approved ones once it is turned on. Settings in `autopilot.json`, working
+  state (runs, monthly image spend, topics used, per-post kicker/art direction) in `autopilot-state.json`, both in the
+  storage folder. Saved settings start paused; nothing is written until an admin turns it on or presses Run now.
+- Premium creatives: gpt-image-1 artwork (high quality, counted at $0.17 against the monthly budget) composed on the
+  server with SkiaSharp (`Services/Creative.cs`) into a 1080×1080 JPEG with headline, eyebrow, logo chip and website as
+  real text; fonts are static files in `Fonts/` (woff2 in wwwroot can't be used by Skia).
+- Metricool also feeds: live confirmation (`GET /v2/scheduler/posts/{id}` every 10 minutes for 7 days after sending),
+  and Reports → Social analytics (`/v2/analytics/timelines`, `/v2/analytics/brand-summary/posts`,
+  `/v2/scheduler/besttimes/{network}`). The full spec is at https://app.metricool.com/api/swagger.json.
 
 ## Open items
-- Not yet tried live: a LinkedIn carousel and a Google Business post through Metricool; plans and articles with the
-  real OpenAI key.
+- Not yet tried live: a LinkedIn carousel and a Google Business post through Metricool; plans, articles, Autopilot
+  and premium creatives with the real OpenAI key; Metricool analytics and live confirmation with the real account
+  (response shapes follow the swagger spec, not yet a real response).
+- Before Autopilot posts go out: set `Publishing.Enabled` true and `PublicBaseUrl` to the https site address on the
+  server (Metricool downloads images from `/media/{id}`), then turn Autopilot on.
 - Upload each brand's logo (Brands); remove `Bootstrap.Password` from the server's `appsettings.Production.json`.
 - welcoinfotech.com has an expired HTTPS certificate and leftover template text.
-- Ideas raised but not built: password reset, engagement analytics, video posts, Instagram carousels.
+- Ideas raised but not built: password reset, video posts, Instagram carousels, Metricool inbox (comments/messages),
+  competitor tracking, daily email to approvers.
 
 ## Website connection (in progress)
 - Studio is taking over managing zapim.com (a Laravel site; source in the parent folder, `D:\Zapim Website`), in steps:
