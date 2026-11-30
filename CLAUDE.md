@@ -59,6 +59,33 @@ locally), plain HTML/CSS/JS front end in `wwwroot` (no build step). See `README.
 - welcoinfotech.com has an expired HTTPS certificate and leftover template text.
 - Ideas raised but not built: password reset, engagement analytics, video posts, Instagram carousels.
 
-## Related work
-- The zapim.com website source is on another PC (more than 30 MB). Website changes are separate from this app; this
-  app's Blog & SEO tab only produces articles to paste into the website.
+## Website connection (in progress)
+- Studio is taking over managing zapim.com (a Laravel site; source in the parent folder, `D:\Zapim Website`), in steps:
+  1. connection + Website dashboard (done), 2. blogs (done), 3. SEO (done), 4. news (done), 5. forms/enquiries (done),
+  6. team (done). Still open: retiring the site's old `/admin` panel (only with the owner's go-ahead) and going live.
+- Team page: Website page → "Team page" tab (named so to avoid confusion with Studio's own Team page). Members show on
+  About us, newest first, when status is `active`; photos in `public/team-uploads`; SVG photos are refused.
+- Forms: the site's contact/demo/partner handlers (`WebController`) now also save each submission through
+  `App\Support\Enquiries::save` (only into columns the table has; never blocks the CRM/email). Times are saved as UTC
+  `Y-m-d H:i:s`. Website page → Forms tab lists, searches, views, deletes and exports CSV (formula-like cells prefixed).
+  Testing a form locally calls the real CRM unless `Http::fake()` is used.
+- News: Website page → News tab. Items link to outside articles (unique link, ignoring a trailing slash); "Fill in from
+  link" reads the article's title/publication/summary/picture through the site (`/api/studio/news/preview`, public
+  http(s) hosts only). Unlike blogs, news with no status is shown (`NewsModel::active`), and new items are shown.
+- SEO: Website page → SEO tab. The site reads `seo_tbl` by a fixed page ID per page (`WebController`); the page list is
+  `Studio/SeoController::PAGES`. Without a row, a page shows its template's fallback: a generic site title on some pages,
+  no title or description at all on others (the API reports which as `fallback`).
+- Blogs: Website page → Blogs tab (list, editor with its own toolbar, cover upload, publish/unpublish, delete) and
+  "Send to website" on Blog & SEO articles (creates a draft). The site applies the old admin's rules (unique slug, cover
+  in `public/blog-uploads`, only status `active` is shown) and strips scripts/event handlers from content. Studio's CSP
+  allows `img-src https:` (plus localhost in Development) so website images show in Studio.
+- Websites are per brand: only Zapim's is connected for now; other brands' sites come later, once their code is
+  available (they need the same `/api/studio` API, or an equivalent plugin for non-Laravel sites).
+- The website exposes `/api/studio/*` (`routes/api.php`, `app/Http/Controllers/Studio/`), guarded by
+  `Authorization: Bearer <STUDIO_API_KEY>` (`config/studio.php`, middleware `studio.key`). In Studio a brand's connection
+  is its `SocialAccount` with Platform `Website` (ExternalId = address, key encrypted; `Services/Website.cs`), set up
+  under Accounts. Studio calls sites from the server only; Website pages are admin-only.
+- The live site caches config (`bootstrap/cache/config.php`): after adding `STUDIO_API_KEY` run `php artisan config:cache`.
+- Locally the site runs in Docker (`D:\Zapim Website\.localdev`, http://localhost:8088); its database is rebuilt from the
+  code, so live column names are unconfirmed. Its session cookie is `zapim_local_session` (SESSION_COOKIE in
+  docker-compose) because a stale secure `zapim_session` cookie for localhost made every form fail with CSRF 419.

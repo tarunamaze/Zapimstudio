@@ -56,6 +56,8 @@ builder.Services.AddScoped<MetricoolClient>();
 builder.Services.AddSingleton<MetricoolSettings>();
 builder.Services.AddSingleton<OpenAiSettings>();
 builder.Services.AddSingleton<LinkTracking>();
+builder.Services.AddHttpClient("website", c => c.Timeout = TimeSpan.FromSeconds(20));
+builder.Services.AddScoped<WebsiteClient>();
 PageFetcher.Register(builder.Services);
 builder.Services.AddHostedService<PublishingWorker>();
 var app = builder.Build();
@@ -98,7 +100,8 @@ app.Use(async (ctx, next) =>
 {
     ctx.Response.Headers["X-Content-Type-Options"] = "nosniff";
     ctx.Response.Headers["Referrer-Policy"] = "same-origin";
-    ctx.Response.Headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+    // Images may also come from brands' websites (blog covers and pictures in blog content): https, or local while developing.
+    ctx.Response.Headers["Content-Security-Policy"] = $"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:{(app.Environment.IsDevelopment() ? " http://localhost:* http://127.0.0.1:*" : "")}; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
     if (ctx.Request.Path.StartsWithSegments("/api")) ctx.Response.Headers.CacheControl = "no-store";
     try { await next(); }
     catch (RuleException e) { ctx.Response.StatusCode = e.Status; await ctx.Response.WriteAsJsonAsync(new { error = e.Message }); }
@@ -247,6 +250,232 @@ object OpenAiStatus(OpenAiSettings s) => new
     defaultTextModel = s.DefaultTextModel, defaultImageModel = s.DefaultImageModel
 };
 object LinkStatus(LinkTracking s) => new { enabled = s.Enabled, medium = s.Medium, updatedAt = s.UpdatedAt };
+// Each brand's own website (see Services/Website.cs). Managing websites is for administrators.
+object WebsiteStatus(int brandId, SocialAccount? a) => new { brandId, connected = a is not null, baseUrl = a?.ExternalId ?? "", name = a?.Name ?? "", verifiedAt = a?.VerifiedAt };
+api.MapGet("/websites", async (HttpContext ctx, MarketingDb db) =>
+{
+    Rules.Admin(ctx);
+    var ids = await Rules.Brands(ctx, db).Select(b => b.Id).ToListAsync();
+    var accounts = await db.Accounts.Where(a => a.Platform == WebsiteClient.Platform && ids.Contains(a.BrandId)).ToListAsync();
+    return ids.Select(id => WebsiteStatus(id, accounts.FirstOrDefault(a => a.BrandId == id)));
+});
+api.MapGet("/brands/{brandId:int}/website", async (int brandId, HttpContext ctx, MarketingDb db, WebsiteClient website) =>
+{
+    Rules.Admin(ctx); await Rules.Brand(ctx, db, brandId); return WebsiteStatus(brandId, await website.Account(brandId));
+});
+api.MapPut("/brands/{brandId:int}/website", async (int brandId, WebsiteInput input, HttpContext ctx, MarketingDb db, WebsiteClient website, CancellationToken ct) =>
+{
+    Rules.Admin(ctx); await Rules.Brand(ctx, db, brandId);
+    var account = await website.Connect(brandId, input.BaseUrl, input.ApiKey, ct);
+    db.Audit.Add(new AuditEntry { BrandId = brandId, UserId = Rules.UserId(ctx), Action = $"Connected website {account.ExternalId}" });
+    await db.SaveChangesAsync(); return WebsiteStatus(brandId, account);
+});
+api.MapDelete("/brands/{brandId:int}/website", async (int brandId, HttpContext ctx, MarketingDb db, WebsiteClient website) =>
+{
+    Rules.Admin(ctx); await Rules.Brand(ctx, db, brandId);
+    if (await website.Account(brandId) is { } account)
+    {
+        db.Accounts.Remove(account);
+        db.Audit.Add(new AuditEntry { BrandId = brandId, UserId = Rules.UserId(ctx), Action = $"Disconnected website {account.ExternalId}" });
+        await db.SaveChangesAsync();
+    }
+    return WebsiteStatus(brandId, null);
+});
+api.MapGet("/brands/{brandId:int}/website/dashboard", async (int brandId, HttpContext ctx, MarketingDb db, WebsiteClient website, CancellationToken ct) =>
+{
+    Rules.Admin(ctx); await Rules.Brand(ctx, db, brandId); return await website.Get(brandId, "/dashboard", ct);
+});
+// Blogs on a brand's website. Studio passes them through; the website applies its own rules and reports problems.
+string[] blogFields = ["title", "slug", "category", "date", "author", "content", "meta_title", "meta_description", "meta_keywords", "live"];
+const string coverError = "The cover image must be a JPEG, PNG or WebP up to 2 MB.";
+async Task<string> BlogTitle(WebsiteClient website, int brandId, int blogId, CancellationToken ct) =>
+    (await website.Get(brandId, $"/blogs/{blogId}", ct)).GetProperty("title").GetString() ?? $"#{blogId}";
+void LogWebsite(MarketingDb db, HttpContext ctx, int brandId, string action) =>
+    db.Audit.Add(new AuditEntry { BrandId = brandId, UserId = Rules.UserId(ctx), Action = action.Length > 240 ? action[..240] : action });
+api.MapGet("/brands/{brandId:int}/website/blogs", async (int brandId, string? q, string? status, int? page, HttpContext ctx, MarketingDb db, WebsiteClient website, CancellationToken ct) =>
+{
+    Rules.Admin(ctx); await Rules.Brand(ctx, db, brandId);
+    var query = $"?page={Math.Clamp(page ?? 1, 1, 10_000)}&status={(status is "live" or "draft" ? status : "")}&q={Uri.EscapeDataString((q ?? "").Trim()[..Math.Min((q ?? "").Trim().Length, 120)])}";
+    return await website.Get(brandId, "/blogs" + query, ct);
+});
+api.MapGet("/brands/{brandId:int}/website/blogs/{blogId:int}", async (int brandId, int blogId, HttpContext ctx, MarketingDb db, WebsiteClient website, CancellationToken ct) =>
+{
+    Rules.Admin(ctx); await Rules.Brand(ctx, db, brandId); return await website.Get(brandId, $"/blogs/{blogId}", ct);
+});
+api.MapPost("/brands/{brandId:int}/website/blogs", async (int brandId, HttpContext ctx, MarketingDb db, WebsiteClient website, CancellationToken ct) =>
+{
+    Rules.Admin(ctx); await Rules.Brand(ctx, db, brandId);
+    var blog = await website.Call(brandId, HttpMethod.Post, "/blogs", await WebsiteClient.Form(ctx.Request, blogFields, "image", 2_000_000, coverError), ct);
+    LogWebsite(db, ctx, brandId, $"{(blog.GetProperty("live").GetBoolean() ? "Published" : "Saved draft")} blog \"{blog.GetProperty("title").GetString()}\" on the website");
+    await db.SaveChangesAsync(); return blog;
+});
+api.MapPost("/brands/{brandId:int}/website/blogs/{blogId:int}", async (int brandId, int blogId, HttpContext ctx, MarketingDb db, WebsiteClient website, CancellationToken ct) =>
+{
+    Rules.Admin(ctx); await Rules.Brand(ctx, db, brandId);
+    var blog = await website.Call(brandId, HttpMethod.Post, $"/blogs/{blogId}", await WebsiteClient.Form(ctx.Request, blogFields, "image", 2_000_000, coverError), ct);
+    LogWebsite(db, ctx, brandId, $"Updated blog \"{blog.GetProperty("title").GetString()}\" on the website");
+    await db.SaveChangesAsync(); return blog;
+});
+api.MapPost("/brands/{brandId:int}/website/blogs/{blogId:int}/status", async (int brandId, int blogId, BlogStatusInput input, HttpContext ctx, MarketingDb db, WebsiteClient website, CancellationToken ct) =>
+{
+    Rules.Admin(ctx); await Rules.Brand(ctx, db, brandId);
+    var blog = await website.Call(brandId, HttpMethod.Post, $"/blogs/{blogId}/status", new FormUrlEncodedContent([new("live", input.Live ? "1" : "0")]), ct);
+    LogWebsite(db, ctx, brandId, $"{(input.Live ? "Published" : "Unpublished")} blog \"{blog.GetProperty("title").GetString()}\" on the website");
+    await db.SaveChangesAsync(); return blog;
+});
+api.MapDelete("/brands/{brandId:int}/website/blogs/{blogId:int}", async (int brandId, int blogId, HttpContext ctx, MarketingDb db, WebsiteClient website, CancellationToken ct) =>
+{
+    Rules.Admin(ctx); await Rules.Brand(ctx, db, brandId);
+    var title = await BlogTitle(website, brandId, blogId, ct);
+    await website.Call(brandId, HttpMethod.Delete, $"/blogs/{blogId}", null, ct);
+    LogWebsite(db, ctx, brandId, $"Deleted blog \"{title}\" from the website");
+    await db.SaveChangesAsync(); return Results.Ok();
+});
+// Team members shown on a brand's website (About us).
+string[] teamFields = ["name", "designation", "linkedin_url", "facebook_url", "instagram_url", "live"];
+const string teamPhotoError = "The photo must be a JPEG, PNG or WebP up to 2 MB.";
+api.MapGet("/brands/{brandId:int}/website/team", async (int brandId, HttpContext ctx, MarketingDb db, WebsiteClient website, CancellationToken ct) =>
+{
+    Rules.Admin(ctx); await Rules.Brand(ctx, db, brandId); return await website.Get(brandId, "/team", ct);
+});
+api.MapPost("/brands/{brandId:int}/website/team", async (int brandId, HttpContext ctx, MarketingDb db, WebsiteClient website, CancellationToken ct) =>
+{
+    Rules.Admin(ctx); await Rules.Brand(ctx, db, brandId);
+    var member = await website.Call(brandId, HttpMethod.Post, "/team", await WebsiteClient.Form(ctx.Request, teamFields, "image", 2_000_000, teamPhotoError), ct);
+    LogWebsite(db, ctx, brandId, $"Added {member.GetProperty("name").GetString()} to the website's team");
+    await db.SaveChangesAsync(); return member;
+});
+api.MapPost("/brands/{brandId:int}/website/team/{memberId:int}", async (int brandId, int memberId, HttpContext ctx, MarketingDb db, WebsiteClient website, CancellationToken ct) =>
+{
+    Rules.Admin(ctx); await Rules.Brand(ctx, db, brandId);
+    var member = await website.Call(brandId, HttpMethod.Post, $"/team/{memberId}", await WebsiteClient.Form(ctx.Request, teamFields, "image", 2_000_000, teamPhotoError), ct);
+    LogWebsite(db, ctx, brandId, $"Updated {member.GetProperty("name").GetString()} in the website's team");
+    await db.SaveChangesAsync(); return member;
+});
+api.MapPost("/brands/{brandId:int}/website/team/{memberId:int}/status", async (int brandId, int memberId, BlogStatusInput input, HttpContext ctx, MarketingDb db, WebsiteClient website, CancellationToken ct) =>
+{
+    Rules.Admin(ctx); await Rules.Brand(ctx, db, brandId);
+    var member = await website.Call(brandId, HttpMethod.Post, $"/team/{memberId}/status", new FormUrlEncodedContent([new("live", input.Live ? "1" : "0")]), ct);
+    LogWebsite(db, ctx, brandId, $"{(input.Live ? "Showed" : "Hid")} {member.GetProperty("name").GetString()} on the website's team");
+    await db.SaveChangesAsync(); return member;
+});
+api.MapDelete("/brands/{brandId:int}/website/team/{memberId:int}", async (int brandId, int memberId, HttpContext ctx, MarketingDb db, WebsiteClient website, CancellationToken ct) =>
+{
+    Rules.Admin(ctx); await Rules.Brand(ctx, db, brandId);
+    await website.Call(brandId, HttpMethod.Delete, $"/team/{memberId}", null, ct);
+    LogWebsite(db, ctx, brandId, $"Removed a team member (#{memberId}) from the website");
+    await db.SaveChangesAsync(); return Results.Ok();
+});
+// Form submissions (enquiries) saved on a brand's website.
+static string EnquiryQuery(string? form, string? q, int? page)
+{
+    var search = (q ?? "").Trim(); search = search[..Math.Min(search.Length, 120)];
+    Rules.Require(form is null or "" or "all" || System.Text.RegularExpressions.Regex.IsMatch(form, "^[a-z]{1,20}$"), "Unknown form.", 404);
+    return $"?form={form ?? ""}&q={Uri.EscapeDataString(search)}&page={Math.Clamp(page ?? 1, 1, 10_000)}";
+}
+api.MapGet("/brands/{brandId:int}/website/enquiries", async (int brandId, string? form, string? q, int? page, HttpContext ctx, MarketingDb db, WebsiteClient website, CancellationToken ct) =>
+{
+    Rules.Admin(ctx); await Rules.Brand(ctx, db, brandId); return await website.Get(brandId, "/enquiries" + EnquiryQuery(form, q, page), ct);
+});
+api.MapGet("/brands/{brandId:int}/website/enquiries/export", async (int brandId, string? form, string? q, HttpContext ctx, MarketingDb db, WebsiteClient website, CancellationToken ct) =>
+{
+    Rules.Admin(ctx); var brand = await Rules.Brand(ctx, db, brandId);
+    var items = (await website.Get(brandId, "/enquiries/export" + EnquiryQuery(form, q, 1), ct)).GetProperty("items");
+    // Cells that start like a formula are prefixed so spreadsheets show them as text.
+    static string Cell(string v) { if (v.Length > 0 && "=+-@\t\r".Contains(v[0])) v = "'" + v; return "\"" + v.Replace("\"", "\"\"") + "\""; }
+    string[] cols = ["date", "formLabel", "name", "email", "phone", "company", "designation", "subject", "message"];
+    var csv = new System.Text.StringBuilder("Received (UTC),Form,Name,Email,Phone,Company,Designation,Subject,Message\r\n");
+    foreach (var e in items.EnumerateArray())
+        csv.Append(string.Join(',', cols.Select(c => Cell(e.TryGetProperty(c, out var v) ? v.ToString() : "")))).Append("\r\n");
+    LogWebsite(db, ctx, brandId, $"Exported {items.GetArrayLength()} website enquiries");
+    await db.SaveChangesAsync();
+    var name = $"{System.Text.RegularExpressions.Regex.Replace(brand.Name.ToLowerInvariant(), "[^a-z0-9]+", "-").Trim('-')}-enquiries-{DateTime.UtcNow:yyyy-MM-dd}.csv";
+    return Results.File(System.Text.Encoding.UTF8.GetPreamble().Concat(System.Text.Encoding.UTF8.GetBytes(csv.ToString())).ToArray(), "text/csv; charset=utf-8", name);
+});
+api.MapDelete("/brands/{brandId:int}/website/enquiries/{form}/{enquiryId:int}", async (int brandId, string form, int enquiryId, HttpContext ctx, MarketingDb db, WebsiteClient website, CancellationToken ct) =>
+{
+    Rules.Admin(ctx); await Rules.Brand(ctx, db, brandId);
+    Rules.Require(System.Text.RegularExpressions.Regex.IsMatch(form, "^[a-z]{1,20}$"), "Unknown form.", 404);
+    await website.Call(brandId, HttpMethod.Delete, $"/enquiries/{form}/{enquiryId}", null, ct);
+    LogWebsite(db, ctx, brandId, $"Deleted a {form} form enquiry (#{enquiryId}) from the website");
+    await db.SaveChangesAsync(); return Results.Ok();
+});
+// News ("in the media") on a brand's website: items that link to outside articles.
+string[] newsFields = ["source_url", "source", "title", "slug", "date", "content", "image_url", "meta_title", "meta_description", "live", "remove_image"];
+const string newsImageError = "The image must be a JPEG, PNG, WebP or GIF up to 2 MB.";
+api.MapGet("/brands/{brandId:int}/website/news", async (int brandId, string? q, string? status, int? page, HttpContext ctx, MarketingDb db, WebsiteClient website, CancellationToken ct) =>
+{
+    Rules.Admin(ctx); await Rules.Brand(ctx, db, brandId);
+    var search = (q ?? "").Trim(); search = search[..Math.Min(search.Length, 120)];
+    return await website.Get(brandId, $"/news?page={Math.Clamp(page ?? 1, 1, 10_000)}&status={(status is "live" or "draft" ? status : "")}&q={Uri.EscapeDataString(search)}", ct);
+});
+api.MapGet("/brands/{brandId:int}/website/news/{newsId:int}", async (int brandId, int newsId, HttpContext ctx, MarketingDb db, WebsiteClient website, CancellationToken ct) =>
+{
+    Rules.Admin(ctx); await Rules.Brand(ctx, db, brandId); return await website.Get(brandId, $"/news/{newsId}", ct);
+});
+api.MapPost("/brands/{brandId:int}/website/news/preview", async (int brandId, NewsPreviewInput input, HttpContext ctx, MarketingDb db, WebsiteClient website, CancellationToken ct) =>
+{
+    Rules.Admin(ctx); await Rules.Brand(ctx, db, brandId);
+    Rules.Require(input.Url.Trim().Length is > 10 and <= 2000, "Paste the full link to the article.");
+    return await website.Call(brandId, HttpMethod.Post, "/news/preview", new FormUrlEncodedContent([new("url", input.Url.Trim())]), ct);
+});
+api.MapPost("/brands/{brandId:int}/website/news", async (int brandId, HttpContext ctx, MarketingDb db, WebsiteClient website, CancellationToken ct) =>
+{
+    Rules.Admin(ctx); await Rules.Brand(ctx, db, brandId);
+    var item = await website.Call(brandId, HttpMethod.Post, "/news", await WebsiteClient.Form(ctx.Request, newsFields, "image", 2_000_000, newsImageError), ct);
+    LogWebsite(db, ctx, brandId, $"Added news \"{item.GetProperty("title").GetString()}\" to the website{(item.GetProperty("live").GetBoolean() ? "" : " (hidden)")}");
+    await db.SaveChangesAsync(); return item;
+});
+api.MapPost("/brands/{brandId:int}/website/news/{newsId:int}", async (int brandId, int newsId, HttpContext ctx, MarketingDb db, WebsiteClient website, CancellationToken ct) =>
+{
+    Rules.Admin(ctx); await Rules.Brand(ctx, db, brandId);
+    var item = await website.Call(brandId, HttpMethod.Post, $"/news/{newsId}", await WebsiteClient.Form(ctx.Request, newsFields, "image", 2_000_000, newsImageError), ct);
+    LogWebsite(db, ctx, brandId, $"Updated news \"{item.GetProperty("title").GetString()}\" on the website");
+    await db.SaveChangesAsync(); return item;
+});
+api.MapPost("/brands/{brandId:int}/website/news/{newsId:int}/status", async (int brandId, int newsId, BlogStatusInput input, HttpContext ctx, MarketingDb db, WebsiteClient website, CancellationToken ct) =>
+{
+    Rules.Admin(ctx); await Rules.Brand(ctx, db, brandId);
+    var item = await website.Call(brandId, HttpMethod.Post, $"/news/{newsId}/status", new FormUrlEncodedContent([new("live", input.Live ? "1" : "0")]), ct);
+    LogWebsite(db, ctx, brandId, $"{(input.Live ? "Showed" : "Hid")} news \"{item.GetProperty("title").GetString()}\" on the website");
+    await db.SaveChangesAsync(); return item;
+});
+api.MapDelete("/brands/{brandId:int}/website/news/{newsId:int}", async (int brandId, int newsId, HttpContext ctx, MarketingDb db, WebsiteClient website, CancellationToken ct) =>
+{
+    Rules.Admin(ctx); await Rules.Brand(ctx, db, brandId);
+    var title = (await website.Get(brandId, $"/news/{newsId}", ct)).GetProperty("title").GetString();
+    await website.Call(brandId, HttpMethod.Delete, $"/news/{newsId}", null, ct);
+    LogWebsite(db, ctx, brandId, $"Deleted news \"{title}\" from the website");
+    await db.SaveChangesAsync(); return Results.Ok();
+});
+// Page SEO on a brand's website: custom meta title, description and keywords per page.
+static string SeoPage(string pageId) { Rules.Require(System.Text.RegularExpressions.Regex.IsMatch(pageId, "^[a-z0-9-]{1,190}$"), "Unknown page.", 404); return pageId; }
+api.MapGet("/brands/{brandId:int}/website/seo", async (int brandId, HttpContext ctx, MarketingDb db, WebsiteClient website, CancellationToken ct) =>
+{
+    Rules.Admin(ctx); await Rules.Brand(ctx, db, brandId); return await website.Get(brandId, "/seo", ct);
+});
+api.MapPut("/brands/{brandId:int}/website/seo/{pageId}", async (int brandId, string pageId, SeoInput input, HttpContext ctx, MarketingDb db, WebsiteClient website, CancellationToken ct) =>
+{
+    Rules.Admin(ctx); await Rules.Brand(ctx, db, brandId);
+    var page = await website.Call(brandId, HttpMethod.Post, $"/seo/{SeoPage(pageId)}", new FormUrlEncodedContent([
+        new("meta_title", input.MetaTitle.Trim()), new("meta_description", input.MetaDescription.Trim()), new("meta_keywords", input.MetaKeywords.Trim())]), ct);
+    LogWebsite(db, ctx, brandId, $"Updated SEO for the {page.GetProperty("label").GetString()} page on the website");
+    await db.SaveChangesAsync(); return page;
+});
+api.MapDelete("/brands/{brandId:int}/website/seo/{pageId}", async (int brandId, string pageId, HttpContext ctx, MarketingDb db, WebsiteClient website, CancellationToken ct) =>
+{
+    Rules.Admin(ctx); await Rules.Brand(ctx, db, brandId);
+    await website.Call(brandId, HttpMethod.Delete, $"/seo/{SeoPage(pageId)}", null, ct);
+    LogWebsite(db, ctx, brandId, $"Removed custom SEO for /{pageId} on the website");
+    await db.SaveChangesAsync(); return Results.Ok();
+});
+api.MapPost("/brands/{brandId:int}/website/images", async (int brandId, HttpContext ctx, MarketingDb db, WebsiteClient website, CancellationToken ct) =>
+{
+    Rules.Admin(ctx); await Rules.Brand(ctx, db, brandId);
+    var form = await WebsiteClient.Form(ctx.Request, [], "image", 4_000_000, "Upload a JPEG, PNG, WebP or GIF image up to 4 MB.");
+    Rules.Require(form.Any(), "Choose an image to upload.");
+    return await website.Call(brandId, HttpMethod.Post, "/images", form, ct);
+});
 api.MapGet("/settings/links", (HttpContext ctx, LinkTracking settings) => { Rules.Admin(ctx); return LinkStatus(settings); });
 api.MapPut("/settings/links", (LinkTrackingInput input, HttpContext ctx, LinkTracking settings) => { Rules.Admin(ctx); settings.Save(input.Enabled, input.Medium); return LinkStatus(settings); });
 api.MapGet("/settings/openai", (HttpContext ctx, OpenAiSettings settings) => { Rules.Admin(ctx); return OpenAiStatus(settings); });
@@ -282,6 +511,7 @@ api.MapPut("/brands/{brandId:int}/metricool", async (int brandId, MetricoolInput
 api.MapPost("/accounts/{id:int}/verify", async (int id, HttpContext ctx, MarketingDb db, Publisher publisher) =>
 {
     Rules.Admin(ctx); var account = await db.Accounts.FindAsync(id) ?? throw new RuleException("Account not found.", 404); await Rules.Brand(ctx, db, account.BrandId);
+    Rules.Require(account.Platform != WebsiteClient.Platform, "Reconnect a website from its Website card instead.");
     await publisher.Verify(account); account.VerifiedAt = DateTime.UtcNow; await db.SaveChangesAsync(); return account;
 });
 api.MapDelete("/accounts/{id:int}", async (int id, HttpContext ctx, MarketingDb db) =>
@@ -371,6 +601,10 @@ public record PlanDate(string Date, string Platform, string Note = "");
 public record TransitionInput(string Action, int Version, DateTime? ScheduledAt = null, string Note = "");
 public record MetricoolInput(string BlogId);
 public record MetricoolSettingsInput(string UserId, string Token = "");
+public record WebsiteInput(string BaseUrl, string ApiKey = "");
+public record BlogStatusInput(bool Live);
+public record NewsPreviewInput(string Url = "");
+public record SeoInput(string MetaTitle = "", string MetaDescription = "", string MetaKeywords = "");
 public record OpenAiSettingsInput(string ApiKey = "", string TextModel = "", string ImageModel = "");
 public record AccountInput(string Platform, string Name, string ExternalId, string Token, DateTime ExpiresAt);
 public record GenerateInput(string Brief, string Platform = "LinkedIn");
