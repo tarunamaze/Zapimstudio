@@ -637,16 +637,23 @@ api.MapPost("/brands/{brandId:int}/creative", async (int brandId, CreativeInput 
     autopilotState.AddSpend(ContentService.PremiumImageCost);
     return asset;
 }).RequireRateLimiting("ai");
-object AutopilotStatus(AutopilotSettings s, AutopilotState state, OpenAiSettings ai)
+object AutopilotStatus(AutopilotSettings s, AutopilotState state, OpenAiSettings ai, AutopilotConfig? shown = null)
 {
     var d = state.Read();
     return new
     {
-        config = s.Current, saved = s.Saved, aiConfigured = ai.Configured, spentThisMonth = d.Spend.GetValueOrDefault(AutopilotState.Month(DateTime.UtcNow)), imageCost = ContentService.PremiumImageCost,
+        config = shown ?? s.Current, saved = s.Saved, aiConfigured = ai.Configured, spentThisMonth = d.Spend.GetValueOrDefault(AutopilotState.Month(DateTime.UtcNow)), imageCost = ContentService.PremiumImageCost,
         message = d.Message, messageAt = d.MessageAt, running = d.Requested, lastRun = d.LastRun, styles = AutopilotSettings.Styles, zones = AutopilotSettings.Zones
     };
 }
-api.MapGet("/autopilot", (HttpContext ctx, AutopilotSettings s, AutopilotState state, OpenAiSettings ai) => { Rules.Approver(ctx); return AutopilotStatus(s, state, ai); });
+api.MapGet("/autopilot", async (HttpContext ctx, MarketingDb db, AutopilotSettings s, AutopilotState state, OpenAiSettings ai) =>
+{
+    Rules.Approver(ctx);
+    if (s.Saved) return AutopilotStatus(s, state, ai);
+    // Until settings are saved, suggest the Zapim brand (the team's choice in the Autopilot form).
+    var zapim = await db.Brands.Where(b => b.Name == "Zapim").Select(b => b.Id).ToArrayAsync();
+    return AutopilotStatus(s, state, ai, s.Current with { BrandIds = zapim });
+});
 api.MapPut("/autopilot", async (AutopilotConfig input, HttpContext ctx, MarketingDb db, AutopilotSettings s, AutopilotState state, OpenAiSettings ai) =>
 {
     Rules.Admin(ctx); s.Save(input, await db.Brands.Select(b => b.Id).ToArrayAsync());
