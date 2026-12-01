@@ -103,108 +103,215 @@ public static class Creative
         return data.ToArray();
     }
 
-    // A designed post on a light layout, in the style of the brand's own event posts: the AI's design fills the square with its
-    // left side and footer kept light; Studio sets one logo, a dark headline (emphasis varies: gradient line, brand-colour line
-    // or none), a gradient pill button with the eyebrow, and a footer with phone, website and email as real text.
-    public static byte[] ComposeClean(byte[]? artwork, byte[]? logo, string brandName, string brandColor, string website, string headline, string kicker, string phone = "", string email = "")
+    // Text layouts for AI-designed posts, picked per post so the feed does not repeat one design. Each tells the AI which
+    // area to keep calm (LayoutBrief) and where Studio sets the text (ComposeClean).
+    public static readonly string[] Layouts = ["left", "right", "top", "card", "bottom"];
+    public static string PickLayout() => Layouts[Random.Shared.Next(Layouts.Length)];
+    public static string LayoutBrief(string layout) => layout switch
+    {
+        "right" => "Keep the right 45% of the image calm, soft and uncluttered (gentle background only); put the main visual on the left half.",
+        "top" => "Keep the top 40% of the image calm, soft and uncluttered (gentle background only); put the main visual in the lower 60%, large and centred or slightly right.",
+        "bottom" => "Keep the bottom 45% of the image calm, soft and uncluttered (gentle background only); put the main visual in the upper half.",
+        "card" => "A full, rich scene across the whole image with the main subject on the right half; the left half may hold softly blurred background, because a frosted glass card with text will sit there.",
+        _ => "Keep the left 45% of the image calm, soft and uncluttered (gentle background only); put the main visual on the right half.",
+    } + " Keep the top-left corner and the bottom 10% plain for the logo and contact line.";
+
+    // A designed post: the AI's design fills the square; Studio sets one logo, a tight heavy headline (last line in a purple
+    // gradient with a curved underline), a gradient pill button with the eyebrow, and a dark footer with phone, website and
+    // email, in one of the Layouts. The text area gets a soft lavender tint over the art, not a white panel.
+    public static byte[] ComposeClean(byte[]? artwork, byte[]? logo, string brandName, string brandColor, string website, string headline, string kicker, string phone = "", string email = "", string layout = "left", int accent = -1, int emphasis = -1)
     {
         var (display, label, body) = Fonts.Value;
+        if (!Layouts.Contains(layout)) layout = "left";
         var brand = SKColor.TryParse(brandColor, out var c) ? c : new SKColor(0x6F, 0x4D, 0xC3);
-        var magenta = new SKColor(0xD6, 0x3A, 0xA8);
-        var ink = new SKColor(0x0B, 0x10, 0x1E);
+        var g1 = brand; var g2 = Mix(brand, new SKColor(0xC0, 0x4B, 0xE0), 0.75f);
+        var ink = new SKColor(0x0B, 0x0E, 0x1A);
+        var tint = new SKColor(0xF4, 0xEF, 0xFF);
         using var surface = SKSurface.Create(new SKImageInfo(Size, Size, SKColorType.Rgba8888, SKAlphaType.Premul));
         var canvas = surface.Canvas;
-        canvas.Clear(new SKColor(0xF6, 0xF2, 0xFF));
+        canvas.Clear(new SKColor(0xF4, 0xEF, 0xFF));
         using var art = artwork is null ? null : SKBitmap.Decode(artwork);
         if (art is not null)
         {
-            var k = Math.Max((float)Size / art.Width, (float)Size / art.Height);
+            var k = Math.Max((float)Size / art.Width, (float)Size / art.Height) * 1.04f;
             float w = art.Width * k, h = art.Height * k;
+            var shiftX = layout == "left" ? 20 : layout == "right" ? -20 : 0;
+            var shiftY = layout == "top" ? 20 : layout == "bottom" ? -20 : 0;
             using var paint = new SKPaint { IsAntialias = true };
             using var image = SKImage.FromBitmap(art);
-            canvas.DrawImage(image, new SKRect((Size - w) / 2, (Size - h) / 2, (Size + w) / 2, (Size + h) / 2), new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear), paint);
+            canvas.DrawImage(image, new SKRect((Size - w) / 2 + shiftX, (Size - h) / 2 + shiftY, (Size + w) / 2 + shiftX, (Size + h) / 2 + shiftY), new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear), paint);
         }
-        // Lavender-white washes: the text column, the logo corner (hides anything the AI drew there) and the footer.
-        var wash = new SKColor(0xFB, 0xF9, 0xFF);
-        Fill(canvas, new SKPoint(0, 0), new SKPoint(Size, 0), [wash.WithAlpha(240), wash.WithAlpha(214), wash.WithAlpha(0)], [0, 0.42f, 0.66f]);
-        using (var corner = new SKPaint { Shader = SKShader.CreateRadialGradient(new SKPoint(Margin + 120, 100), 520, [wash.WithAlpha(252), wash.WithAlpha(235), wash.WithAlpha(0)], [0, 0.45f, 1], SKShaderTileMode.Clamp) })
+
+        // Soft lavender tint over the text area (the art still shows through), the logo corner and the footer.
+        switch (layout)
+        {
+            case "left": Fill(canvas, new SKPoint(0, 0), new SKPoint(Size, 0), [tint.WithAlpha(215), tint.WithAlpha(190), tint.WithAlpha(90), tint.WithAlpha(0)], [0, 0.46f, 0.6f, 0.74f]); break;
+            case "right": Fill(canvas, new SKPoint(Size, 0), new SKPoint(0, 0), [tint.WithAlpha(215), tint.WithAlpha(190), tint.WithAlpha(90), tint.WithAlpha(0)], [0, 0.46f, 0.6f, 0.74f]); break;
+            case "top": Fill(canvas, new SKPoint(0, 0), new SKPoint(0, Size), [tint.WithAlpha(220), tint.WithAlpha(195), tint.WithAlpha(80), tint.WithAlpha(0)], [0, 0.4f, 0.52f, 0.64f]); break;
+            case "bottom": Fill(canvas, new SKPoint(0, Size), new SKPoint(0, 0), [tint.WithAlpha(225), tint.WithAlpha(195), tint.WithAlpha(80), tint.WithAlpha(0)], [0, 0.48f, 0.6f, 0.72f]); break;
+        }
+        using (var corner = new SKPaint { Shader = SKShader.CreateRadialGradient(new SKPoint(Margin + 110, 100), 430, [tint.WithAlpha(235), tint.WithAlpha(200), tint.WithAlpha(0)], [0, 0.45f, 1], SKShaderTileMode.Clamp) })
             canvas.DrawRect(new SKRect(0, 0, Size, Size), corner);
-        FillRect(canvas, new SKRect(0, 900, Size, Size), new SKPoint(0, 900), new SKPoint(0, 958), [SKColors.White.WithAlpha(0), SKColors.White.WithAlpha(246)], null);
+        FillRect(canvas, new SKRect(0, 900, Size, Size), new SKPoint(0, 900), new SKPoint(0, 955), [new SKColor(0xFB, 0xF9, 0xFF, 0), new SKColor(0xFB, 0xF9, 0xFF, 240)], null);
 
         // One logo, top-left; the brand name when no logo is uploaded.
         using var logoBitmap = logo is null ? null : SKBitmap.Decode(logo);
         if (logoBitmap is not null)
         {
-            float h = 66, w = Math.Min(300, h * logoBitmap.Width / logoBitmap.Height);
+            float h = 58, w = Math.Min(280, h * logoBitmap.Width / logoBitmap.Height);
             using var image = SKImage.FromBitmap(logoBitmap);
-            canvas.DrawImage(image, new SKRect(Margin, 66, Margin + w, 66 + h), new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear));
+            canvas.DrawImage(image, new SKRect(Margin, 70, Margin + w, 70 + h), new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear));
         }
         else
         {
-            using var nameFont = new SKFont(display, 38);
+            using var nameFont = new SKFont(display, 36);
             using var namePaint = new SKPaint { IsAntialias = true, Color = ink };
-            canvas.DrawText(brandName.ToUpperInvariant(), Margin, 120, SKTextAlign.Left, nameFont, namePaint);
+            canvas.DrawText(brandName.ToUpperInvariant(), Margin, 118, SKTextAlign.Left, nameFont, namePaint);
         }
 
-        // Headline in the left column, largest size that fits in five lines.
+        // Where the text block goes in this layout: left edge, column width, and the vertical band it is centred in
+        // (top-anchored for "top", bottom-anchored for "bottom").
+        const float cardPad = 40;
+        var (x0, columnWidth, bandTop, bandBottom, maxLines, maxSize) = layout switch
+        {
+            "right" => (Size * 0.5f, Size * 0.5f - Margin, 205f, 880f, 4, 80f),
+            "top" => ((float)Margin, Size - Margin * 2f, 175f, 520f, 3, 84f),
+            "bottom" => ((float)Margin, Size * 0.66f, 470f, 900f, 3, 78f),
+            "card" => (Margin + cardPad, Size * 0.43f, 230f, 860f, 4, 70f),
+            _ => ((float)Margin, Size * 0.47f, 205f, 880f, 4, 84f),
+        };
+
+        // Headline: heavy, tightly tracked and tightly leaded, largest size that fits the column.
         var text = string.IsNullOrWhiteSpace(headline) ? brandName : headline.Trim();
-        const float columnWidth = Size * 0.52f;
-        float size = 88; List<string> lines;
-        using var headFont = new SKFont(display, size);
+        float size = maxSize; List<string> lines;
+        using var headFont = new SKFont(display, size) { Subpixel = true };
         while (true)
         {
             headFont.Size = size;
-            lines = Wrap(text, headFont, columnWidth);
-            if ((lines.Count <= 5 && lines.All(l => headFont.MeasureText(l) <= columnWidth + 4)) || size <= 46) break;
-            size -= 4;
+            lines = WrapTracked(text, headFont, columnWidth, -0.03f * size);
+            if ((lines.Count <= maxLines && lines.All(l => Tracked(l, headFont, -0.03f * size) <= columnWidth + 2)) || size <= 42) break;
+            size -= 2;
         }
-        if (lines.Count > 5) { lines = lines.Take(5).ToList(); lines[4] = lines[4].TrimEnd('.', ',') + "…"; }
-        var lineHeight = size * 1.1f;
+        if (lines.Count > maxLines + 1) { lines = lines.Take(maxLines + 1).ToList(); lines[^1] = lines[^1].TrimEnd('.', ',') + "…"; }
+        var tracking = -0.03f * size;
+        var lineHeight = size * 1.04f;
 
-        // Button text: the eyebrow in title case.
-        var cta = (string.IsNullOrWhiteSpace(kicker) ? brandName : kicker).Trim();
-        cta = TitleCase(cta);
-        if (cta.Length > 34) cta = cta[..34].TrimEnd() + "…";
-        using var ctaFont = new SKFont(label, 30);
-        float pillH = 70, ctaW = ctaFont.MeasureText(cta), pillW = ctaW + 56 + 52;
+        var cta = TitleCase((string.IsNullOrWhiteSpace(kicker) ? brandName : kicker).Trim());
+        if (cta.Length > 32) cta = cta[..32].TrimEnd() + "…";
+        using var ctaFont = new SKFont(label, 25) { Subpixel = true };
+        float pillH = 58, pillW = ctaFont.MeasureText(cta) + 48 + 46;
+        // Accent with the headline, varied per post: 0 gradient button, 1 small label above the headline, 2 headline only.
+        if (accent is < 0 or > 2) accent = Random.Shared.Next(3);
+        bool button = accent == 0, eyebrow = accent == 1;
+        var label2 = cta.ToUpperInvariant();
+        using var eyebrowFont = new SKFont(label, 24) { Subpixel = true };
+        float eyebrowH = eyebrow ? 52 : 0;
+        float eyebrowW = eyebrow ? Tracked(label2, eyebrowFont, 3.2f) : 0;
 
-        var blockHeight = lineHeight * lines.Count + 46 + pillH;
-        var top = Math.Max(250f, (240 + 880) / 2f - blockHeight / 2);
-        var firstBaseline = top + size * 0.82f;
-        var emphasis = lines.Count > 1 ? Random.Shared.Next(3) : 2;   // 0 gradient line, 1 brand-colour line, 2 none
+        var blockHeight = eyebrowH + lineHeight * lines.Count + (button ? 72 + pillH : 34);
+        var top = layout switch
+        {
+            "top" => bandTop,
+            "bottom" => bandBottom - blockHeight,
+            _ => Math.Clamp((bandTop + bandBottom) / 2 - blockHeight / 2, bandTop, bandBottom - blockHeight),
+        };
+
+        // "card": a frosted glass card behind the text, blurring the art beneath it.
+        if (layout == "card")
+        {
+            var widest = Math.Max(lines.Max(l => Tracked(l, headFont, tracking)), Math.Max(button ? pillW : 0, eyebrowW));
+            var card = new SKRoundRect(new SKRect(x0 - cardPad, top - cardPad, x0 + widest + cardPad, top + blockHeight + cardPad - 6), 30);
+            using (var shadow = new SKPaint { IsAntialias = true, Color = new SKColor(0x3A, 0x22, 0x80, 40), MaskFilter = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 26) })
+                canvas.DrawRoundRect(new SKRoundRect(new SKRect(card.Rect.Left + 10, card.Rect.Top + 22, card.Rect.Right - 10, card.Rect.Bottom + 18), 30), shadow);
+            using (var snap = surface.Snapshot())
+            {
+                canvas.Save();
+                canvas.ClipRoundRect(card, SKClipOperation.Intersect, true);
+                using (var blur = new SKPaint { ImageFilter = SKImageFilter.CreateBlur(26, 26) }) canvas.DrawImage(snap, 0, 0, blur);
+                using (var frost = new SKPaint { Color = new SKColor(255, 255, 255, 165) }) canvas.DrawRect(card.Rect, frost);
+                canvas.Restore();
+            }
+            using (var edge = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 2, Color = new SKColor(255, 255, 255, 210) })
+                canvas.DrawRoundRect(card, edge);
+        }
+
+        if (eyebrow)
+        {
+            using var eyePaint = new SKPaint { IsAntialias = true, Shader = SKShader.CreateLinearGradient(new SKPoint(x0, 0), new SKPoint(x0 + eyebrowW, 0), [g1, g2], SKShaderTileMode.Clamp) };
+            DrawTracked(canvas, label2, x0, top + 24, eyebrowFont, eyePaint, 3.2f);
+        }
+        var firstBaseline = top + eyebrowH + size * 0.8f;
+        // Headline emphasis, varied per post: 0 gradient last line with a curved underline, 1 gradient last line, 2 highlighter
+        // stroke behind the last line, 3 last line in white on a gradient box, 4 all dark with a short gradient bar above.
+        if (emphasis is < 0 or > 4) emphasis = Random.Shared.Next(5);
+        if (lines.Count == 1 && emphasis is 0 or 1) emphasis = 4;
         using var headPaint = new SKPaint { IsAntialias = true, Color = ink };
+        var last = lines.Count - 1;
+        var lastBaseline = firstBaseline + last * lineHeight;
+        if (emphasis == 4 && !eyebrow)
+        {
+            using var bar = new SKPaint { IsAntialias = true, Shader = SKShader.CreateLinearGradient(new SKPoint(x0, 0), new SKPoint(x0 + 96, 0), [g1, g2], SKShaderTileMode.Clamp) };
+            var barY = firstBaseline - size * 0.8f - 26;
+            canvas.DrawRoundRect(new SKRect(x0, barY, x0 + 96, barY + 8), 4, 4, bar);
+        }
+        float emWidth = 0;
         for (var i = 0; i < lines.Count; i++)
         {
             var y = firstBaseline + i * lineHeight;
-            if (i == lines.Count - 1 && emphasis < 2)
+            var em = i == last && emphasis < 4;
+            if (!em) { DrawTracked(canvas, lines[i], x0 - 2, y, headFont, headPaint, tracking); continue; }
+            emWidth = Tracked(lines[i], headFont, tracking);
+            using var grad = new SKPaint { IsAntialias = true, Shader = SKShader.CreateLinearGradient(new SKPoint(x0, 0), new SKPoint(x0 + emWidth, 0), [g1, g2], SKShaderTileMode.Clamp) };
+            switch (emphasis)
             {
-                var lw = headFont.MeasureText(lines[i]);
-                using var em = new SKPaint { IsAntialias = true, Color = brand };
-                if (emphasis == 0) em.Shader = SKShader.CreateLinearGradient(new SKPoint(Margin, 0), new SKPoint(Margin + lw, 0), [brand, magenta], SKShaderTileMode.Clamp);
-                canvas.DrawText(lines[i], Margin - 3, y, SKTextAlign.Left, headFont, em);
+                case 2:
+                    using (var marker = new SKPaint { IsAntialias = true, Color = g2.WithAlpha(70) })
+                        canvas.DrawRoundRect(new SKRect(x0 - 8, y - size * 0.36f, x0 + emWidth + 8, y + size * 0.12f), 8, 8, marker);
+                    DrawTracked(canvas, lines[i], x0 - 2, y, headFont, headPaint, tracking);
+                    break;
+                case 3:
+                    using (var box = new SKPaint { IsAntialias = true, Shader = SKShader.CreateLinearGradient(new SKPoint(x0 - 16, 0), new SKPoint(x0 + emWidth + 16, 0), [g1, g2], SKShaderTileMode.Clamp) })
+                        canvas.DrawRoundRect(new SKRect(x0 - 16, y - size * 0.8f, x0 + emWidth + 16, y + size * 0.24f), 16, 16, box);
+                    using (var onBox = new SKPaint { IsAntialias = true, Color = SKColors.White })
+                        DrawTracked(canvas, lines[i], x0 - 2, y, headFont, onBox, tracking);
+                    break;
+                default:
+                    DrawTracked(canvas, lines[i], x0 - 2, y, headFont, grad, tracking);
+                    break;
             }
-            else canvas.DrawText(lines[i], Margin - 3, y, SKTextAlign.Left, headFont, headPaint);
         }
-
-        // Gradient pill button with the eyebrow and an arrow in a white circle.
-        var pillTop = firstBaseline + (lines.Count - 1) * lineHeight + 46;
-        var pillRect = new SKRect(Margin, pillTop, Margin + pillW, pillTop + pillH);
-        using (var shadow = new SKPaint { IsAntialias = true, Color = brand.WithAlpha(60), MaskFilter = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 14) })
-            canvas.DrawRoundRect(new SKRect(pillRect.Left + 6, pillRect.Top + 12, pillRect.Right - 6, pillRect.Bottom + 10), pillH / 2, pillH / 2, shadow);
-        using (var pill = new SKPaint { IsAntialias = true, Shader = SKShader.CreateLinearGradient(new SKPoint(pillRect.Left, 0), new SKPoint(pillRect.Right, 0), [brand, magenta], SKShaderTileMode.Clamp) })
-            canvas.DrawRoundRect(pillRect, pillH / 2, pillH / 2, pill);
-        using var white = new SKPaint { IsAntialias = true, Color = SKColors.White };
-        canvas.DrawText(cta, Margin + 30, pillTop + pillH / 2 + 10, SKTextAlign.Left, ctaFont, white);
-        var cx = pillRect.Right - 36; var cy = pillTop + pillH / 2;
-        canvas.DrawCircle(cx, cy, 22, white);
-        using (var arrow = new SKPaint { IsAntialias = true, Color = brand, Style = SKPaintStyle.Stroke, StrokeWidth = 3.5f, StrokeCap = SKStrokeCap.Round, StrokeJoin = SKStrokeJoin.Round })
-        using (var path = new SKPath())
+        if (emphasis == 0 && emWidth > 0)
         {
-            path.MoveTo(cx - 9, cy); path.LineTo(cx + 9, cy); path.MoveTo(cx + 2, cy - 7); path.LineTo(cx + 9, cy); path.LineTo(cx + 2, cy + 7);
-            canvas.DrawPath(path, arrow);
+            var uw = Math.Min(emWidth * 0.92f, 360);
+            using var swoosh = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 7, StrokeCap = SKStrokeCap.Round, Shader = SKShader.CreateLinearGradient(new SKPoint(x0, 0), new SKPoint(x0 + uw, 0), [g1, g2], SKShaderTileMode.Clamp) };
+            using var curve = new SKPath();
+            curve.MoveTo(x0 + 4, lastBaseline + 26);
+            curve.QuadTo(x0 + uw * 0.45f, lastBaseline + 14, x0 + uw, lastBaseline + 22);
+            canvas.DrawPath(curve, swoosh);
         }
 
-        // Footer: phone, website and email, each with an icon in a gradient circle.
+        // Gradient pill button with the eyebrow and an arrow in a white circle (only when this post uses a button).
+        if (button)
+        {
+            var pillTop = lastBaseline + 66;
+            var pillRect = new SKRect(x0, pillTop, x0 + pillW, pillTop + pillH);
+            using (var shadow = new SKPaint { IsAntialias = true, Color = g1.WithAlpha(70), MaskFilter = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 12) })
+                canvas.DrawRoundRect(new SKRect(pillRect.Left + 8, pillRect.Top + 12, pillRect.Right - 8, pillRect.Bottom + 8), pillH / 2, pillH / 2, shadow);
+            using (var pill = new SKPaint { IsAntialias = true, Shader = SKShader.CreateLinearGradient(new SKPoint(pillRect.Left, 0), new SKPoint(pillRect.Right, 0), [g1, g2], SKShaderTileMode.Clamp) })
+                canvas.DrawRoundRect(pillRect, pillH / 2, pillH / 2, pill);
+            using var white = new SKPaint { IsAntialias = true, Color = SKColors.White };
+            canvas.DrawText(cta, x0 + 26, pillTop + pillH / 2 + 9, SKTextAlign.Left, ctaFont, white);
+            var cx = pillRect.Right - 32; var cy = pillTop + pillH / 2;
+            canvas.DrawCircle(cx, cy, 19, white);
+            using (var arrow = new SKPaint { IsAntialias = true, Color = g1, Style = SKPaintStyle.Stroke, StrokeWidth = 3.2f, StrokeCap = SKStrokeCap.Round, StrokeJoin = SKStrokeJoin.Round })
+            using (var path = new SKPath())
+            {
+                path.MoveTo(cx - 8, cy); path.LineTo(cx + 8, cy); path.MoveTo(cx + 2, cy - 6); path.LineTo(cx + 8, cy); path.LineTo(cx + 2, cy + 6);
+                canvas.DrawPath(path, arrow);
+            }
+        }
+
+        // Footer: phone, website and email in black icon circles with dark text, above a hairline.
         var site = (string.IsNullOrWhiteSpace(website) ? "" : website).Replace("https://", "").Replace("http://", "").TrimEnd('/');
         var items = new List<(char Icon, string Text)>();
         if (!string.IsNullOrWhiteSpace(phone)) items.Add(('p', phone.Trim()));
@@ -212,29 +319,49 @@ public static class Creative
         if (!string.IsNullOrWhiteSpace(email)) items.Add(('m', email.Trim()));
         if (items.Count > 0)
         {
-            using var footFont = new SKFont(body, 25);
+            using var footFont = new SKFont(body, 24) { Subpixel = true };
             var colW = (Size - Margin * 2f) / items.Count;
-            while (items.Any(it => footFont.MeasureText(it.Text) + 58 > colW) && footFont.Size > 17) footFont.Size -= 1;
-            using var line = new SKPaint { IsAntialias = true, Shader = SKShader.CreateLinearGradient(new SKPoint(Margin, 0), new SKPoint(Size - Margin, 0), [brand.WithAlpha(0), brand.WithAlpha(120), magenta.WithAlpha(120), magenta.WithAlpha(0)], [0, 0.2f, 0.8f, 1], SKShaderTileMode.Clamp) };
-            canvas.DrawRect(new SKRect(Margin, 962, Size - Margin, 964), line);
-            using var footPaint = new SKPaint { IsAntialias = true, Color = new SKColor(0x22, 0x28, 0x3A) };
-            const float fy = 1018;
+            while (items.Any(it => footFont.MeasureText(it.Text) + 54 > colW) && footFont.Size > 17) footFont.Size -= 1;
+            using var hair = new SKPaint { IsAntialias = true, Color = new SKColor(0x0B, 0x0E, 0x1A, 34) };
+            canvas.DrawRect(new SKRect(Margin, 964, Size - Margin, 965.5f), hair);
+            using var footPaint = new SKPaint { IsAntialias = true, Color = new SKColor(0x1B, 0x1F, 0x2E) };
+            using var dot = new SKPaint { IsAntialias = true, Color = ink };
+            const float fy = 1016;
             for (var i = 0; i < items.Count; i++)
             {
-                var (icon, label2) = items[i];
-                var width = 44 + 14 + footFont.MeasureText(label2);
-                var x0 = items.Count == 1 ? Margin : Margin + colW * i + (colW - width) / 2;
-                using (var dot = new SKPaint { IsAntialias = true, Shader = SKShader.CreateLinearGradient(new SKPoint(x0, fy - 22), new SKPoint(x0 + 44, fy + 22), [brand, magenta], SKShaderTileMode.Clamp) })
-                    canvas.DrawCircle(x0 + 22, fy, 22, dot);
-                DrawIcon(canvas, icon, x0 + 22, fy);
-                canvas.DrawText(label2, x0 + 58, fy + footFont.Size * 0.36f, SKTextAlign.Left, footFont, footPaint);
+                var (icon, text2) = items[i];
+                var width = 40 + 14 + footFont.MeasureText(text2);
+                var fx = items.Count == 1 ? Margin : i == 0 ? Margin : i == items.Count - 1 ? Size - Margin - width : Margin + colW * i + (colW - width) / 2;
+                canvas.DrawCircle(fx + 20, fy, 20, dot);
+                DrawIcon(canvas, icon, fx + 20, fy);
+                canvas.DrawText(text2, fx + 54, fy + footFont.Size * 0.36f, SKTextAlign.Left, footFont, footPaint);
             }
         }
 
         using var snapshot = surface.Snapshot();
-        using var data = snapshot.Encode(SKEncodedImageFormat.Jpeg, 90);
+        using var data = snapshot.Encode(SKEncodedImageFormat.Jpeg, 92);
         return data.ToArray();
     }
+
+    // Text with letter-spacing (Skia has none built in): each character advanced by its width plus the tracking.
+    private static float Tracked(string text, SKFont font, float tracking) => text.Length == 0 ? 0 : text.Sum(ch => font.MeasureText(ch.ToString())) + tracking * (text.Length - 1);
+    private static void DrawTracked(SKCanvas canvas, string text, float x, float y, SKFont font, SKPaint paint, float tracking)
+    {
+        foreach (var ch in text) { var t = ch.ToString(); canvas.DrawText(t, x, y, SKTextAlign.Left, font, paint); x += font.MeasureText(t) + tracking; }
+    }
+    private static List<string> WrapTracked(string text, SKFont font, float width, float tracking)
+    {
+        var lines = new List<string>(); var line = "";
+        foreach (var word in text.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var attempt = line.Length == 0 ? word : line + " " + word;
+            if (line.Length > 0 && Tracked(attempt, font, tracking) > width) { lines.Add(line); line = word; }
+            else line = attempt;
+        }
+        if (line.Length > 0) lines.Add(line);
+        return lines;
+    }
+    private static SKColor Mix(SKColor a, SKColor b, float t) => new((byte)(a.Red + (b.Red - a.Red) * t), (byte)(a.Green + (b.Green - a.Green) * t), (byte)(a.Blue + (b.Blue - a.Blue) * t));
 
     // "VOICE AI POWER" -> "Voice AI Power": small words lower case (except first), known acronyms and names kept as written.
     private static readonly Dictionary<string, string> Words = new(StringComparer.OrdinalIgnoreCase)

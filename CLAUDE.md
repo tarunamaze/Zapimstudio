@@ -79,9 +79,13 @@ locally), plain HTML/CSS/JS front end in `wwwroot` (no build step). See `README.
   added by `ContentService.MasterBrief` to every premium/AI image of the brand (styled or not) and passed to Autopilot's
   art direction as `visualBrief`. With a master prompt the default palette line is dropped. All image prompts also carry
   `DesignerLook` (designer-made, no hacker/neon/robot sci-fi). Styled images treat attached pictures as a style guide only.
-- Image style "ai" (AI-designed post): the AI draws the design with the left 45% and the footer light; `Creative.ComposeClean`
-  sets one logo, a dark headline (emphasis varies: gradient line, brand-colour line or none), a gradient pill button with the
-  eyebrow, and a footer with phone, website and email (phone/email saved with the master prompt). Prompts end with `NoMarks`
+- Image style "ai" (AI-designed post): a random text layout per post (`Creative.Layouts`: left, right, top, card, bottom);
+  the AI is told which area to keep calm (`LayoutBrief`), the text area gets a soft lavender tint (not white); `Creative.ComposeClean`
+  also varies per post the accent (button / small label above / none) and the headline emphasis (gradient line + underline,
+  gradient line, highlighter, gradient box, dark with bar above);
+  sets one logo, a tight heavy headline (Plus Jakarta, -3% tracking; last line in a brand-purple gradient with a curved
+  underline), a gradient pill button with the
+  eyebrow, and a footer with phone, website and email in black icon circles (phone/email saved with the master prompt). Prompts end with `NoMarks`
   (no logos, wordmarks or text anywhere, incl. clothing) so the AI never adds a second logo. Autopilot `VisualMix`
   (mix/people/graphic): `ContentService.PickVisual` gives each post a random cast, place and shot, or a graphic idea, passed to
   the copy (`visualType`) and the image. Topic rotation is a round robin (`AutopilotStateData.TopicOrder`).

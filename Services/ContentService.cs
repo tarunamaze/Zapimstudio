@@ -355,10 +355,11 @@ public class ContentService(IHttpClientFactory factory, OpenAiSettings ai, Marke
         var palette = HasMaster(brand) ? "" : $"Brand colour {brand.Color} as the accent on a bright, airy, mostly white or very light background; at most one subtle gradient.";
         var master = (visual.Length > 0 ? " " + visual : "") + DesignerLook + MasterBrief(brand);
         var look = lookNotes.Trim().Length > 0 ? $" Also: {lookNotes.Trim()}." : "";
+        var layout = Creative.PickLayout();   // where Studio sets the text on an AI-designed post
         var prompt = style switch
         {
             "photo" => $"A realistic, high-end editorial photograph for {brand.Name} ({brand.Audience}). Scene: {direction}. Natural light, shallow depth of field, premium magazine quality. No text, letters, numbers, logos or screens with readable words.{look}{master}{NoMarks}",
-            "ai" => $"A finished premium square social media post design for {brand.Name}, like a campaign ad from a top creative agency. Topic and visual idea: {direction}. {palette} Keep the left 45% of the image calm, light and empty (soft white or a very light tint of the palette) and the bottom 12% plain and light: Studio sets the logo, headline, a button and the contact line there as real text. Put the main visual on the right half, with depth and polish; graphic accents may flow softly into the empty area. Absolutely no text, letters, numbers, logos, watermarks or UI with readable words.{look}{master}{NoMarks}",
+            "ai" => $"A finished premium square social media post design for {brand.Name}, like a campaign ad from a top creative agency. Topic and visual idea: {direction}. {palette} {Creative.LayoutBrief(layout)} Studio sets the logo, headline, a button and the contact line in those calm areas as real text. Give the main visual depth and polish; graphic accents may flow softly into the calm areas. Absolutely no text, letters, numbers, logos, watermarks or UI with readable words.{look}{master}{NoMarks}",
             _ => $"A premium key visual for a {brand.Name} social post about: {direction}. {palette} Realistic photography or polished product-style 3D, natural light, real depth, elegant composition. Keep the lower third simple and uncluttered: Studio sets the headline there. Absolutely no text, letters, numbers, logos, watermarks or UI with readable words.{look}{master}{NoMarks}",
         };
         var art = await ImageBytes(openAi, prompt, "high", ct);
@@ -367,7 +368,7 @@ public class ContentService(IHttpClientFactory factory, OpenAiSettings ai, Marke
         {
             var logoBytes = logo && brand.LogoAssetId.Length > 0 && File.Exists(storage.AssetPath(brand.LogoAssetId)) ? await File.ReadAllBytesAsync(storage.AssetPath(brand.LogoAssetId), ct) : null;
             var contact = styles.Master(brand.Id);
-            final = Creative.ComposeClean(art, logoBytes, brand.Name, brand.Color, brand.Website, headline, kicker, contact.Phone, contact.Email);
+            final = Creative.ComposeClean(art, logoBytes, brand.Name, brand.Color, brand.Website, headline, kicker, contact.Phone, contact.Email, layout);
         }
         if (style == "art")
         {

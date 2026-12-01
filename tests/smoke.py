@@ -505,7 +505,7 @@ def main():
             check(abs(spent["spentThisMonth"] - 0.17 * len(auto)) < 0.001 and "wrote" in spent["message"], "Image spending is counted against the monthly budget")
             designed = admin.call(f'/api/brands/{b["id"]}/creative', "POST", {"headline": "Every channel, one inbox", "kicker": "omnichannel", "style": "ai"})
             ai_prompt = [r for r in FakeMetricool.requests if r["path"] == "/images/generations"][-1]["body"]["prompt"]
-            check("left 45%" in ai_prompt and "no text" in ai_prompt.lower() and jpeg_size(admin.raw(f'/api/assets/{designed["id"]}')) == (1080, 1080), "AI-designed posts leave room for the headline and logo, which Studio sets as clean text")
+            check(("calm, soft and uncluttered" in ai_prompt or "frosted glass card" in ai_prompt) and "no text" in ai_prompt.lower() and jpeg_size(admin.raw(f'/api/assets/{designed["id"]}')) == (1080, 1080), "AI-designed posts leave room for the headline and logo, which Studio sets as clean text")
             before = len(auto)
             admin.call("/api/autopilot/run", "POST", {"brandId": b["id"]})
             for _ in range(60):
