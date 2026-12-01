@@ -365,6 +365,9 @@ def main():
             private = admin.call(f'/api/brands/{b["id"]}/posts', "POST", dict(payload, title="Private B"))
             editor.call(f'/api/posts/{private["id"]}/transition', "POST", {"action": "review", "version": private["version"]}, expected=404)
             check(all(p["brandId"] == a["id"] for p in editor.call("/api/posts")), "Post listing and direct mutation respect brand isolation")
+            archived = admin.call(f'/api/posts/{private["id"]}/transition', "POST", {"action": "archive", "version": private["version"]})
+            restored = admin.call(f'/api/posts/{private["id"]}/transition', "POST", {"action": "draft", "version": archived["version"]})
+            check(archived["status"] == "Archived" and restored["status"] == "Draft", "An archived post can be restored to draft")
             account = admin.call(f'/api/brands/{a["id"]}/accounts', "POST", {"platform": "Facebook", "name": "Test only", "externalId": "123456789", "token": "test-token-never-used-externally", "expiresAt": "2035-01-01T00:00:00Z"})
             check("protectedToken" not in account and "token" not in account, "Account responses never expose tokens")
             check(all("protectedToken" not in x for x in editor.call(f'/api/brands/{a["id"]}/accounts')), "Account listing redacts secrets")
@@ -493,8 +496,16 @@ def main():
             image = admin.raw(f'/api/assets/{auto[0]["assetId"]}')
             check(image[:3] == b"\xff\xd8\xff" and jpeg_size(image) == (1080, 1080), "Premium creatives are composed on the server as 1080×1080 JPEGs")
             check(len(set(FakeMetricool.autopilot_topics[:3])) == min(3, len(auto)), "Autopilot rotates topics instead of repeating one")
+            briefs = [json.loads(r["body"]["input"]) for r in FakeMetricool.requests if r["path"] == "/responses" and isinstance(r["body"], dict) and r["body"].get("text", {}).get("format", {}).get("name") == "autopilot_post"]
+            check(briefs and all(x["visualType"].startswith("Visual type for this post") for x in briefs), "Each Autopilot post gets its own visual: a new cast and place, or a graphic idea")
+            admin.call("/api/autopilot", "PUT", dict(config, visualMix="nope"), expected=400)
+            check(admin.call("/api/autopilot", "PUT", dict(config, visualMix="graphic"))["config"]["visualMix"] == "graphic", "What Autopilot pictures show can be set")
+            admin.call("/api/autopilot", "PUT", config)
             spent = admin.call("/api/autopilot")
             check(abs(spent["spentThisMonth"] - 0.17 * len(auto)) < 0.001 and "wrote" in spent["message"], "Image spending is counted against the monthly budget")
+            designed = admin.call(f'/api/brands/{b["id"]}/creative', "POST", {"headline": "Every channel, one inbox", "kicker": "omnichannel", "style": "ai"})
+            ai_prompt = [r for r in FakeMetricool.requests if r["path"] == "/images/generations"][-1]["body"]["prompt"]
+            check("left 45%" in ai_prompt and "no text" in ai_prompt.lower() and jpeg_size(admin.raw(f'/api/assets/{designed["id"]}')) == (1080, 1080), "AI-designed posts leave room for the headline and logo, which Studio sets as clean text")
             before = len(auto)
             admin.call("/api/autopilot/run", "POST", {"brandId": b["id"]})
             for _ in range(60):
@@ -572,6 +583,21 @@ def main():
             admin.call(f'/api/brands/{b["id"]}/design-styles/{full["id"]}', "DELETE")
             renamed = admin.call(f'/api/brands/{b["id"]}/design-styles/{style["id"]}', "PUT", dict(style_in, name="Navy 3D v2", prompt="Navy, glossy, calm."))
             check(renamed["name"] == "Navy 3D v2" and [x["name"] for x in admin.call(f'/api/brands/{b["id"]}/design-styles')] == ["Navy 3D v2"], "Design styles can be edited and deleted")
+            # Topics already booked for the coming days, those posts archived, then a new topic added: the next run must
+            # still rotate (it used to give the new topic to every slot because the others looked "used" later on).
+            for p in admin.call("/api/posts"):
+                if p["brandId"] == b["id"] and p["autopilot"] and p["id"] not in (auto[0]["id"], auto[1]["id"]) and p["status"] in ("Draft", "InReview", "ChangesRequested"):
+                    admin.call(f'/api/posts/{p["id"]}/transition', "POST", {"action": "archive", "version": p["version"]})
+            admin.call("/api/autopilot", "PUT", dict(config, aheadDays=4, themes=["Bulk email campaigns"] + config["themes"]))
+            before = len(FakeMetricool.autopilot_topics)
+            admin.call("/api/autopilot/run", "POST", {"brandId": b["id"]})
+            for _ in range(120):
+                time.sleep(.5)
+                if len(FakeMetricool.autopilot_topics) > before and not admin.call("/api/autopilot")["running"]:
+                    break
+            rerun = FakeMetricool.autopilot_topics[before:]
+            check(len(rerun) >= 2 and len(set(rerun[:4])) == min(4, len(rerun)) and rerun[0] == "Bulk email campaigns", "After archiving and adding a topic, Autopilot still rotates topics: " + ", ".join(rerun))
+            admin.call("/api/autopilot", "PUT", config)
 
             # Analytics from Metricool.
             stats = admin.call(f'/api/brands/{b["id"]}/analytics?days=30')

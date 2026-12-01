@@ -221,7 +221,7 @@ api.MapPost("/posts/{id:int}/transition", async (int id, TransitionInput input, 
             break;
         case "changes": Rules.Approver(ctx); Rules.Require(old == "InReview", "Post is not in review."); Rules.Require(!string.IsNullOrWhiteSpace(input.Note) && input.Note.Length <= 2000, "Add a review note (up to 2,000 characters)."); post.Status = "ChangesRequested"; post.ReviewNote = input.Note; break;
         case "draft":
-            Rules.Require(old is "InReview" or "Approved" or "Scheduled" or "ChangesRequested", "This post cannot return to draft."); post.Status = "Draft"; post.ApprovedBy = null;
+            Rules.Require(old is "InReview" or "Approved" or "Scheduled" or "ChangesRequested" or "Archived", "This post cannot return to draft."); post.Status = "Draft"; post.ApprovedBy = null;
             // Autopilot posts keep their slot as the suggested time; other posts lose the scheduled time.
             if (!post.Autopilot) post.ScheduledAt = null;
             break;
@@ -275,10 +275,12 @@ api.MapPost("/posts/{id:int}/regenerate", async (int id, RegenerateInput input, 
     var brand = await db.Brands.FindAsync(post.BrandId) ?? throw new RuleException("Brand not found.", 404);
     var meta = autopilotState.Read().Posts.GetValueOrDefault(post.Id) ?? new AutopilotPostMeta(post.Title, "", post.Title, DateTime.UtcNow);
     string headline = post.Title, kicker = meta.Kicker, direction = meta.Direction;
+    // A fresh person, place or graphic idea for each new Autopilot image, so it does not repeat the last one.
+    var visual = post.Autopilot ? ContentService.PickVisual(c.ImageStyle == "photo" ? "people" : c.VisualMix) : "";
     if (input.Part == "all")
     {
         var zone = AutopilotSettings.Zone(c.TimeZone);
-        var copy = await content.AutopilotCopy(brand, meta.Topic, post.Networks, TimeZoneInfo.ConvertTimeFromUtc(post.ScheduledAt ?? DateTime.UtcNow, zone), c);
+        var copy = await content.AutopilotCopy(brand, meta.Topic, post.Networks, TimeZoneInfo.ConvertTimeFromUtc(post.ScheduledAt ?? DateTime.UtcNow, zone), c, default, visual);
         post.Title = copy.Title[..Math.Min(copy.Title.Length, 160)]; post.Caption = copy.Caption.Length > Rules.CaptionLimit(post.Networks) ? copy.Caption[..Rules.CaptionLimit(post.Networks)] : copy.Caption;
         (headline, kicker, direction) = (copy.Headline, copy.Kicker, copy.Direction);
         autopilotState.Update(s => s.Posts[post.Id] = meta with { Kicker = kicker, Direction = direction });
@@ -288,7 +290,7 @@ api.MapPost("/posts/{id:int}/regenerate", async (int id, RegenerateInput input, 
     var design = styleId == "none" ? null : styleId.Length > 0 ? styles.Find(styleId) : post.Autopilot ? autopilot.NextStyle(post.BrandId, c) : null;
     Rules.Require(input.StyleId is not { Length: > 0 } || input.StyleId == "none" || design?.BrandId == post.BrandId, "Choose a design style of this brand.");
     if (design?.BrandId != post.BrandId) design = null;
-    var asset = await content.PremiumCreative(brand, headline, kicker, direction, c.ImageStyle, c.LookNotes, c.Logo, default, design);
+    var asset = await content.PremiumCreative(brand, headline, kicker, direction, c.ImageStyle, c.LookNotes, c.Logo, default, design, visual);
     autopilotState.AddSpend(ContentService.PremiumImageCost);
     autopilotState.Update(s => s.Posts[post.Id] = (s.Posts.GetValueOrDefault(post.Id) ?? meta) with { StyleId = design?.Id ?? "" });
     post.AssetId = asset.Id;

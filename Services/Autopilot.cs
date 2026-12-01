@@ -21,6 +21,8 @@ public record AutopilotConfig
     public string TimeZone { get; init; } = "Asia/Kolkata";
     public string[] SkipDates { get; init; } = [];
     public string ImageStyle { get; init; } = "art";
+    // What the pictures show: "mix" (people photos and graphic designs in turn), "people" or "graphic".
+    public string VisualMix { get; init; } = "mix";
     public bool Logo { get; init; } = true;
     public decimal MonthlyBudget { get; init; } = 30;
     public string LookNotes { get; init; } = "";
@@ -57,6 +59,7 @@ public class AutopilotSettings(Storage storage, IDataProtectionProvider protecti
         var skip = Clean(c.SkipDates, 120, 10);
         Rules.Require(skip.All(d => DateOnly.TryParseExact(d, "yyyy-MM-dd", out _)), "Enter dates to skip as yyyy-MM-dd, one per line.");
         Rules.Require(Styles.Contains(c.ImageStyle), "Choose an image style.");
+        Rules.Require(ContentService.VisualMixes.Contains(c.VisualMix ?? "mix"), "Choose what the pictures show.");
         Rules.Require(c.MonthlyBudget is >= 0 and <= 1000, "Set a monthly image budget between 0 and 1,000 USD.");
         Rules.Require(c.Hashtags is >= 0 and <= 15, "Use 0 to 15 hashtags.");
         Rules.Require(c.LookNotes.Length <= 1000 && c.ToneNotes.Length <= 1000 && c.FixedTags.Length <= 200 && c.Language.Trim().Length is > 0 and <= 40, "Keep notes under 1,000 characters.");
@@ -64,7 +67,7 @@ public class AutopilotSettings(Storage storage, IDataProtectionProvider protecti
         var networks = ContentService.Platforms.Where(c.Networks.Contains).ToArray();
         Rules.Require(c.NetworkMode == "all" || networks.Length > 0, "Choose at least one network.");
         Rules.Require(c.BrandIds.All(knownBrands.Contains), "Unknown brand.");
-        var saved = c with { Times = times.OrderBy(t => t).ToArray(), Themes = themes, SkipDates = skip, Networks = networks, BrandIds = c.BrandIds.Distinct().ToArray(), DesignStyleIds = c.DesignStyleIds.Distinct().Take(60).ToArray(), Language = c.Language.Trim(), UpdatedAt = DateTime.UtcNow };
+        var saved = c with { VisualMix = c.VisualMix ?? "mix", Times = times.OrderBy(t => t).ToArray(), Themes = themes, SkipDates = skip, Networks = networks, BrandIds = c.BrandIds.Distinct().ToArray(), DesignStyleIds = c.DesignStyleIds.Distinct().Take(60).ToArray(), Language = c.Language.Trim(), UpdatedAt = DateTime.UtcNow };
         Write(saved);
         return saved;
     }
@@ -108,6 +111,8 @@ public class AutopilotStateData
     public Dictionary<int, string> LastRun { get; set; } = [];
     public Dictionary<string, decimal> Spend { get; set; } = [];
     public Dictionary<int, Dictionary<string, string>> Topics { get; set; } = [];
+    // Topics in the order Autopilot picked them per brand (newest last), so the rotation is a true round robin.
+    public Dictionary<int, List<string>> TopicOrder { get; set; } = [];
     public Dictionary<int, AutopilotPostMeta> Posts { get; set; } = [];
     public List<int> Requested { get; set; } = [];
     public string Message { get; set; } = "";
@@ -176,11 +181,15 @@ public class AutopilotService(MarketingDb db, AutopilotSettings settings, Autopi
         return AutopilotSettings.Slots(c, DateTime.UtcNow.AddMinutes(5), DateTime.UtcNow.AddDays(60)).FirstOrDefault(s => !taken.Contains(s)) is var s && s != default ? s : null;
     }
 
-    private static string Topic(AutopilotConfig c, Dictionary<string, string> used, DateOnly day)
+    // The topic for one slot: never one used within NoRepeatDays of the slot (before or after it: slots are filled ahead),
+    // and among the rest the one picked longest ago, so every topic gets its turn. When every topic is that close, it still
+    // takes the one picked longest ago instead of comparing dates, which repeated a newly added topic in every slot.
+    private static string Topic(AutopilotConfig c, Dictionary<string, string> used, List<string> order, DateOnly day)
     {
-        DateOnly Last(string t) => used.TryGetValue(t, out var d) && DateOnly.TryParseExact(d, "yyyy-MM-dd", out var x) ? x : DateOnly.MinValue;
-        var fresh = c.Themes.Where(t => Last(t).AddDays(c.NoRepeatDays) <= day).ToArray();
-        return (fresh.Length > 0 ? fresh : c.Themes).OrderBy(Last).First();
+        bool Near(string t) => used.TryGetValue(t, out var d) && DateOnly.TryParseExact(d, "yyyy-MM-dd", out var x) && Math.Abs(day.DayNumber - x.DayNumber) < c.NoRepeatDays;
+        int Since(string t) { var i = order.LastIndexOf(t); return i < 0 ? int.MaxValue : order.Count - 1 - i; }
+        var pool = c.Themes.Where(t => !Near(t)).ToArray();
+        return (pool.Length > 0 ? pool : c.Themes).OrderByDescending(Since).ThenBy(t => Array.IndexOf(c.Themes, t)).First();
     }
 
     // Fills the brand's free slots in the next AheadDays with posts awaiting approval. Returns how many were created.
@@ -198,10 +207,12 @@ public class AutopilotService(MarketingDb db, AutopilotSettings settings, Autopi
         {
             Rules.Require(state.SpentThisMonth + ContentService.PremiumImageCost <= c.MonthlyBudget, $"Monthly image budget of {c.MonthlyBudget:0.##} USD reached; Autopilot stopped creating posts until next month or a higher budget.");
             var local = TimeZoneInfo.ConvertTimeFromUtc(slot, zone);
-            var topic = Topic(c, state.Read().Topics.GetValueOrDefault(brandId) ?? [], DateOnly.FromDateTime(local));
-            var copy = await content.AutopilotCopy(brand, topic, networks, local, c, ct);
+            var read = state.Read();
+            var topic = Topic(c, read.Topics.GetValueOrDefault(brandId) ?? [], read.TopicOrder.GetValueOrDefault(brandId) ?? [], DateOnly.FromDateTime(local));
+            var visual = ContentService.PickVisual(c.ImageStyle == "photo" ? "people" : c.VisualMix, created);
+            var copy = await content.AutopilotCopy(brand, topic, networks, local, c, ct, visual);
             var design = NextStyle(brandId, c);
-            var asset = await content.PremiumCreative(brand, copy.Headline, copy.Kicker, copy.Direction, c.ImageStyle, c.LookNotes, c.Logo, ct, design);
+            var asset = await content.PremiumCreative(brand, copy.Headline, copy.Kicker, copy.Direction, c.ImageStyle, c.LookNotes, c.Logo, ct, design, visual);
             state.AddSpend(ContentService.PremiumImageCost);
             var caption = copy.Caption.Length > Rules.CaptionLimit(networks) ? copy.Caption[..Rules.CaptionLimit(networks)] : copy.Caption;
             var post = new Post { BrandId = brandId, CreatedBy = Post.AutopilotUser, Title = copy.Title[..Math.Min(copy.Title.Length, 160)], Platform = string.Join(',', networks), Caption = caption, AssetId = asset.Id, Status = "InReview", ScheduledAt = slot };
@@ -212,6 +223,8 @@ public class AutopilotService(MarketingDb db, AutopilotSettings settings, Autopi
             state.Update(s =>
             {
                 (s.Topics.TryGetValue(brandId, out var t) ? t : s.Topics[brandId] = [])[topic] = DateOnly.FromDateTime(local).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                var picked = s.TopicOrder.TryGetValue(brandId, out var po) ? po : s.TopicOrder[brandId] = [];
+                picked.Add(topic); if (picked.Count > 200) picked.RemoveRange(0, picked.Count - 200);
                 s.Posts[post.Id] = new AutopilotPostMeta(topic, copy.Kicker, copy.Direction, DateTime.UtcNow, design?.Id ?? "");
                 foreach (var old in s.Posts.Where(p => p.Value.CreatedAt < DateTime.UtcNow.AddDays(-90)).Select(p => p.Key).ToList()) s.Posts.Remove(old);
             });

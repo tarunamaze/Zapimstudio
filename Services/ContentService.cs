@@ -24,10 +24,52 @@ public class ContentService(IHttpClientFactory factory, OpenAiSettings ai, Marke
     private string MasterBrief(Brand brand)
     {
         var m = styles.Master(brand.Id);
-        return (m.Prompt.Length > 0 ? $" Brand master visual brief (follow it for colours, typography, people, layout and finish; where it conflicts with anything above, the brief wins): {m.Prompt}" : "")
+        return (m.Prompt.Length > 0 ? $" Brand master visual brief (follow it for colours, lighting, people, layout and finish; where it conflicts with anything above, the brief wins, except the visual type, text and logo instructions above): {m.Prompt}" : "")
             + (m.Avoid.Length > 0 ? $" The brand never wants: {m.Avoid}" : "");
     }
     private bool HasMaster(Brand brand) => styles.Master(brand.Id).Prompt.Length > 0;
+
+    // What each Autopilot picture shows, so posts do not repeat one person, outfit, place or idea: people photography with a
+    // fresh cast, setting and shot each time, or a graphic design without people. "mix" alternates between the two.
+    public static readonly string[] VisualMixes = ["mix", "people", "graphic"];
+    private static readonly string[] Casts =
+    [
+        "a woman in her twenties with curly hair, wearing a mustard knit top", "a man in his forties with a trimmed beard, in a navy polo shirt",
+        "a woman in her fifties with short grey hair, in a soft cardigan", "a young man with glasses in a grey hoodie", "a woman in a hijab and a beige blazer",
+        "a Sikh man in a turban and a crisp white shirt", "a woman in her thirties in a printed cotton kurti", "a man in his thirties in a linen kurta",
+        "two colleagues of different ages talking over a laptop", "a small team of three around a table", "a delivery rider in a branded jacket",
+        "a shop owner in an apron behind the counter", "a doctor in a white coat at a reception desk", "a woman in a green saree at a store counter",
+        "a man in his sixties in a checked shirt reading his phone", "a young woman with a ponytail in a denim jacket", "a man in a black turtleneck at a standing desk",
+        "a customer-support agent wearing a headset, in a teal shirt"
+    ];
+    private static readonly string[] Places =
+    [
+        "a bright open-plan office", "a modern retail store", "a warehouse with stacked parcels", "a home office by a large window", "a cafe table near the window",
+        "a clinic reception", "a bank branch", "a co-working space with plants", "a customer-support floor", "a loading bay with a delivery van", "a college campus",
+        "a hotel front desk", "a factory floor", "a busy city street outside a shop", "a living room sofa in the evening", "a glass-walled meeting room"
+    ];
+    private static readonly string[] Shots =
+    [
+        "close-up of hands holding a phone", "medium shot from the side", "wide shot that shows the whole space", "over-the-shoulder view of the screen",
+        "candid moment mid-conversation", "slightly low angle, confident", "subject on the right third with soft background blur"
+    ];
+    private static readonly string[] Graphics =
+    [
+        "a clean 3D scene of floating glass interface cards and message bubbles around one central object", "a smartphone mockup showing a chat on a soft gradient, with small floating icons",
+        "an isometric illustration of the workflow from customer to business", "a bold poster-style composition of large abstract shapes and one hero icon",
+        "a soft 3D illustration of the product idea as one memorable object", "a minimal flow of connected icons showing the steps, without words or numbers",
+        "a layered paper-cut style illustration", "a dashboard-style composition of rounded cards with simple charts, without readable words or numbers",
+        "a flat vector illustration with friendly characters, no photography", "a glossy 3D icon set arranged in a neat grid with one highlighted"
+    ];
+    private static T Pick<T>(T[] list) => list[Random.Shared.Next(list.Length)];
+    // index: the post's place in this run, so one run alternates people and graphics (starting at random).
+    public static string PickVisual(string? mix, int index = 0)
+    {
+        var graphic = mix == "graphic" || (mix != "people" && (index + Random.Shared.Next(2)) % 2 == 1);
+        return graphic
+            ? $"Visual type for this post: a graphic design with no people or photography. Idea: {Pick(Graphics)}."
+            : $"Visual type for this post: real people photography. Cast: {Pick(Casts)}. Setting: {Pick(Places)}. Shot: {Pick(Shots)}. Use this person, outfit and place, not ones from earlier posts.";
+    }
     private static readonly string[] Layouts = ["editorial", "photo", "none", "carousel"];
     public static readonly string[] Platforms = ["LinkedIn", "Instagram", "Facebook", "Google"];
     private static readonly object SlidesSchema = new { type = "array", items = new { type = "object", additionalProperties = false, required = new[] { "headline", "body" }, properties = new { headline = new { type = "string" }, body = new { type = "string" } } } };
@@ -302,22 +344,27 @@ public class ContentService(IHttpClientFactory factory, OpenAiSettings ai, Marke
 
     // A finished premium creative: AI artwork in the brand's world with the headline, eyebrow, logo and website set
     // on top as real text (style "art"); a realistic photo with no text ("photo"); or a design drawn entirely by the AI ("ai").
-    public async Task<Asset> PremiumCreative(Brand brand, string headline, string kicker, string direction, string style = "art", string lookNotes = "", bool logo = true, CancellationToken ct = default, DesignStyle? design = null)
+    public async Task<Asset> PremiumCreative(Brand brand, string headline, string kicker, string direction, string style = "art", string lookNotes = "", bool logo = true, CancellationToken ct = default, DesignStyle? design = null, string visual = "")
     {
         var openAi = Key("make premium creatives");
-        if (design is not null) return await StyledCreative(openAi, brand, headline, kicker, direction, design, ct);
+        if (design is not null) return await StyledCreative(openAi, brand, headline, kicker, direction + (visual.Length > 0 ? " " + visual : ""), design, ct);
         // With a master prompt the brand's own palette and look apply; otherwise a bright, airy look with the brand colour as accent.
         var palette = HasMaster(brand) ? "" : $"Brand colour {brand.Color} as the accent on a bright, airy, mostly white or very light background; at most one subtle gradient.";
-        var master = DesignerLook + MasterBrief(brand);
+        var master = (visual.Length > 0 ? " " + visual : "") + DesignerLook + MasterBrief(brand);
         var look = lookNotes.Trim().Length > 0 ? $" Also: {lookNotes.Trim()}." : "";
         var prompt = style switch
         {
             "photo" => $"A realistic, high-end editorial photograph for {brand.Name} ({brand.Audience}). Scene: {direction}. Natural light, shallow depth of field, premium magazine quality. No text, letters, numbers, logos or screens with readable words.{look}{master}",
-            "ai" => $"A premium square social media post for {brand.Name}, designed like a campaign ad from a top creative agency. Headline printed exactly as: \"{headline}\". Small eyebrow text: \"{kicker}\". Visual idea: {direction}. {palette} Bold modern sans-serif typography with a clear hierarchy, generous spacing, balanced editorial layout.{look}{master} Spell every word exactly as given; add no other text, no fake logos, no statistics.",
+            "ai" => $"A finished premium square social media post design for {brand.Name}, like a campaign ad from a top creative agency. Topic and visual idea: {direction}. {palette} Keep the left 45% of the image calm, light and empty (soft white or a very light tint of the palette): Studio sets the logo, headline and website there as real text. Put the main visual on the right half, with depth and polish; graphic accents may flow softly into the empty area. Absolutely no text, letters, numbers, logos, watermarks or UI with readable words.{look}{master}",
             _ => $"A premium key visual for a {brand.Name} social post about: {direction}. {palette} Realistic photography or polished product-style 3D, natural light, real depth, elegant composition. Keep the lower third simple and uncluttered: Studio sets the headline there. Absolutely no text, letters, numbers, logos, watermarks or UI with readable words.{look}{master}",
         };
         var art = await ImageBytes(openAi, prompt, "high", ct);
         byte[] final = art;
+        if (style == "ai")
+        {
+            var logoBytes = logo && brand.LogoAssetId.Length > 0 && File.Exists(storage.AssetPath(brand.LogoAssetId)) ? await File.ReadAllBytesAsync(storage.AssetPath(brand.LogoAssetId), ct) : null;
+            final = Creative.ComposeClean(art, logoBytes, brand.Name, brand.Color, brand.Website, headline, kicker);
+        }
         if (style == "art")
         {
             var logoBytes = logo && brand.LogoAssetId.Length > 0 && File.Exists(storage.AssetPath(brand.LogoAssetId)) ? await File.ReadAllBytesAsync(storage.AssetPath(brand.LogoAssetId), ct) : null;
@@ -402,7 +449,7 @@ public class ContentService(IHttpClientFactory factory, OpenAiSettings ai, Marke
     }
 
     // One Autopilot post on a chosen topic: a single caption for all the networks it goes to, plus the creative's words and art direction.
-    public async Task<(string Title, string Caption, string Headline, string Kicker, string Direction)> AutopilotCopy(Brand brand, string topic, string[] networks, DateTime localTime, AutopilotConfig config, CancellationToken ct = default)
+    public async Task<(string Title, string Caption, string Headline, string Kicker, string Direction)> AutopilotCopy(Brand brand, string topic, string[] networks, DateTime localTime, AutopilotConfig config, CancellationToken ct = default, string visual = "")
     {
         var openAi = Key("run Autopilot");
         var schema = new
@@ -415,8 +462,8 @@ public class ContentService(IHttpClientFactory factory, OpenAiSettings ai, Marke
             $" Write one social post on the given topic that will be published unchanged on all of these networks at once: {string.Join(", ", networks)}. Keep it under 2,000 characters and make it read naturally on each of them. " +
             $"Write in {config.Language}. End with exactly {config.Hashtags} relevant hashtags{(tags.Length > 0 ? $", always including {tags}" : "")}. You may include the most relevant link from the brand description once (Studio turns it into 'link in bio' on Instagram). " +
             "creativeHeadline: under 60 characters, the single idea of the post, no hashtags. kicker: 2-4 word uppercase eyebrow. title: a short internal name. " +
-            "artDirection: one or two sentences describing the concrete scene a senior graphic designer would build for this topic: for example a real person in a believable work setting, a real product moment, or a clean interface card shown in context. Make it specific and different from the recent posts. No abstract sci-fi, hacker, matrix, robot, neon circuit or glowing-network imagery, and no text in the image. Follow visualBrief when given. Mention a festival or special day only when it genuinely falls on the post's date.",
-            new { brand.Name, brand.Description, brand.Tone, brand.Audience, brand.Website, topic, toneNotes = config.ToneNotes, visualBrief = styles.Master(brand.Id).Prompt is { Length: > 0 } vb ? vb[..Math.Min(vb.Length, 3000)] : "", postDate = localTime.ToString("dddd d MMMM yyyy HH:mm", CultureInfo.InvariantCulture), recentPostTitles = await RecentTitles(brand.Id) },
+            "artDirection: one or two sentences describing the concrete scene a senior graphic designer would build for this topic: for example a real person in a believable work setting, a real product moment, or a clean interface card shown in context. Make it specific and different from the recent posts. No abstract sci-fi, hacker, matrix, robot, neon circuit or glowing-network imagery, and no text in the image. Follow visualBrief when given, and describe exactly the visualType given (its cast, setting and shot, or its graphic idea). Mention a festival or special day only when it genuinely falls on the post's date.",
+            new { brand.Name, brand.Description, brand.Tone, brand.Audience, brand.Website, topic, toneNotes = config.ToneNotes, visualType = visual, visualBrief = styles.Master(brand.Id).Prompt is { Length: > 0 } vb ? vb[..Math.Min(vb.Length, 3000)] : "", postDate = localTime.ToString("dddd d MMMM yyyy HH:mm", CultureInfo.InvariantCulture), recentPostTitles = await RecentTitles(brand.Id) },
             "autopilot_post", schema);
         var caption = Text(r, "caption", 2200);
         Rules.Require(caption.Length > 20, "The AI did not return a usable post. It will try again on the next run.", 502);

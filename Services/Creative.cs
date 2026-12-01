@@ -103,6 +103,85 @@ public static class Creative
         return data.ToArray();
     }
 
+    // A designed post on a light layout: the AI's design fills the square and keeps its left side light and empty; Studio sets
+    // the logo, eyebrow, headline (dark, last line in the brand colour), an accent bar and the website there as real text.
+    public static byte[] ComposeClean(byte[]? artwork, byte[]? logo, string brandName, string brandColor, string website, string headline, string kicker)
+    {
+        var (display, label, body) = Fonts.Value;
+        var brand = SKColor.TryParse(brandColor, out var c) ? c : new SKColor(0x00, 0x38, 0xC9);
+        var ink = new SKColor(0x0B, 0x10, 0x1E);
+        using var surface = SKSurface.Create(new SKImageInfo(Size, Size, SKColorType.Rgba8888, SKAlphaType.Premul));
+        var canvas = surface.Canvas;
+        canvas.Clear(new SKColor(0xF7, 0xF5, 0xFF));
+        using var art = artwork is null ? null : SKBitmap.Decode(artwork);
+        if (art is not null)
+        {
+            var k = Math.Max((float)Size / art.Width, (float)Size / art.Height);
+            float w = art.Width * k, h = art.Height * k;
+            using var paint = new SKPaint { IsAntialias = true };
+            using var image = SKImage.FromBitmap(art);
+            canvas.DrawImage(image, new SKRect((Size - w) / 2, (Size - h) / 2, (Size + w) / 2, (Size + h) / 2), new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear), paint);
+        }
+        // A soft white wash from the left keeps dark text readable whatever the AI drew there.
+        Fill(canvas, new SKPoint(0, 0), new SKPoint(Size, 0), [new SKColor(255, 255, 255, 235), new SKColor(255, 255, 255, 205), new SKColor(255, 255, 255, 0)], [0, 0.40f, 0.66f]);
+
+        // Logo as uploaded (no chip on a light background); the brand name when there is none.
+        using var logoBitmap = logo is null ? null : SKBitmap.Decode(logo);
+        if (logoBitmap is not null)
+        {
+            float h = 66, w = Math.Min(300, h * logoBitmap.Width / logoBitmap.Height);
+            using var image = SKImage.FromBitmap(logoBitmap);
+            canvas.DrawImage(image, new SKRect(Margin, 70, Margin + w, 70 + h), new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear));
+        }
+        else
+        {
+            using var nameFont = new SKFont(display, 36);
+            using var namePaint = new SKPaint { IsAntialias = true, Color = ink };
+            canvas.DrawText(brandName.ToUpperInvariant(), Margin, 120, SKTextAlign.Left, nameFont, namePaint);
+        }
+
+        // Headline: dark, bold, in the left half; largest size that fits in five lines; the last line in the brand colour.
+        var text = string.IsNullOrWhiteSpace(headline) ? brandName : headline.Trim();
+        const float columnWidth = Size * 0.50f;
+        float size = 86; List<string> lines;
+        using var headFont = new SKFont(display, size);
+        while (true)
+        {
+            headFont.Size = size;
+            lines = Wrap(text, headFont, columnWidth);
+            if ((lines.Count <= 5 && lines.All(l => headFont.MeasureText(l) <= columnWidth + 4)) || size <= 46) break;
+            size -= 4;
+        }
+        if (lines.Count > 5) { lines = lines.Take(5).ToList(); lines[4] = lines[4].TrimEnd('.', ',') + "…"; }
+        var lineHeight = size * 1.1f;
+        var blockHeight = lineHeight * lines.Count;
+        var firstBaseline = 540 - blockHeight / 2 + size * 0.8f;
+        using var headPaint = new SKPaint { IsAntialias = true, Color = ink };
+        using var accentPaint = new SKPaint { IsAntialias = true, Color = brand };
+        for (var i = 0; i < lines.Count; i++)
+            canvas.DrawText(lines[i], Margin - 3, firstBaseline + i * lineHeight, SKTextAlign.Left, headFont, lines.Count > 1 && i == lines.Count - 1 ? accentPaint : headPaint);
+
+        // Eyebrow above the headline, letter-spaced in the brand colour.
+        var eyebrow = (string.IsNullOrWhiteSpace(kicker) ? brandName : kicker).Trim().ToUpperInvariant();
+        if (eyebrow.Length > 40) eyebrow = eyebrow[..40];
+        using var kickerFont = new SKFont(label, 24);
+        var x = (float)Margin; var kickerY = firstBaseline - size - 22;
+        foreach (var ch in eyebrow) { var t = ch.ToString(); canvas.DrawText(t, x, kickerY, SKTextAlign.Left, kickerFont, accentPaint); x += kickerFont.MeasureText(t) + 2.2f; }
+
+        // Accent bar under the headline and the website at the foot.
+        var barY = firstBaseline + (lines.Count - 1) * lineHeight + 40;
+        using var bar = new SKPaint { IsAntialias = true, Shader = SKShader.CreateLinearGradient(new SKPoint(Margin, 0), new SKPoint(Margin + 150, 0), [brand, new SKColor(0xFF, 0x39, 0x64)], SKShaderTileMode.Clamp) };
+        canvas.DrawRoundRect(new SKRect(Margin, barY, Margin + 150, barY + 7), 3.5f, 3.5f, bar);
+        using var siteFont = new SKFont(body, 26);
+        using var sitePaint = new SKPaint { IsAntialias = true, Color = new SKColor(0x3B, 0x44, 0x5C) };
+        var site = (string.IsNullOrWhiteSpace(website) ? brandName : website).Replace("https://", "").Replace("http://", "").TrimEnd('/');
+        canvas.DrawText(site, Margin, 1000, SKTextAlign.Left, siteFont, sitePaint);
+
+        using var snapshot = surface.Snapshot();
+        using var data = snapshot.Encode(SKEncodedImageFormat.Jpeg, 90);
+        return data.ToArray();
+    }
+
     // A picture as a JPEG no larger than max pixels on its longest side (transparent areas become white), for sending to the AI.
     public static byte[] Shrink(byte[] bytes, int max = 1024)
     {
