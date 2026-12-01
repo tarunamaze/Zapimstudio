@@ -5,6 +5,7 @@ SQL Server instead of SQLite: set TEST_SQLSERVER to a server connection string w
 command for the same server (e.g. "sqlcmd -S localhost -U sa -P ... -C"). A throwaway database is created and dropped.
 No external messages, provider calls or persistent workspace records are created.
 """
+import base64
 import http.cookiejar
 import http.server
 import datetime
@@ -125,6 +126,8 @@ class FakeMetricool(http.server.BaseHTTPRequestHandler):
     """Stands in for app.metricool.com: one brand (4242) with LinkedIn and Facebook connected. Records every request."""
     requests = []
     autopilot_topics = []
+    edits = []
+    style_images = 0
     next_id = 99
     networks = {}
     failed_once = False
@@ -208,6 +211,10 @@ class FakeMetricool(http.server.BaseHTTPRequestHandler):
             if self.headers.get("Authorization") != "Bearer test-openai-key-0123456789":
                 return self.reply(401, {})
             request = FakeMetricool.requests[-1]["body"]
+            if request["text"]["format"]["name"] == "design_style":
+                FakeMetricool.style_images = sum(1 for c in request["input"][0]["content"] if c["type"] == "input_image")
+                result = {"style": "Navy background with glossy 3D shapes; headline bottom-left in bold white.", "avoid": "No red."}
+                return self.reply(200, {"output": [{"type": "message", "content": [{"type": "output_text", "text": json.dumps(result)}]}]})
             data = json.loads(request["input"])
             if request["text"]["format"]["name"] == "content_plan" and "dates" in data:
                 wrong = {"date": "2000-01-01", "platform": "Instagram", "time": "11:15", "pillar": "Picked", "title": "Dated post", "caption": "On the day.", "creativeHeadline": "Today", "kicker": "today", "layout": "editorial", "slides": [], "imagePrompt": "", "rationale": "Because."}
@@ -232,6 +239,12 @@ class FakeMetricool(http.server.BaseHTTPRequestHandler):
             else:
                 result = {"title": "Picked by AI", "caption": "A caption.", "creativeHeadline": "One platform", "kicker": "every channel", "layout": "none", "imagePrompt": "An office.", "time": "18:00", "rationale": "Evening reach."}
             return self.reply(200, {"output": [{"type": "message", "content": [{"type": "output_text", "text": json.dumps(result)}]}]})
+        if self.path == "/images/edits" and self.command == "POST":
+            if self.headers.get("Authorization") != "Bearer test-openai-key-0123456789":
+                return self.reply(401, {})
+            body = FakeMetricool.requests[-1]["body"]
+            FakeMetricool.edits.append({"images": len(body["images"]), "prompt": body["prompt"], "dataUrls": all(i["image_url"].startswith("data:image/jpeg;base64,") for i in body["images"])})
+            return self.reply(200, {"data": [{"b64_json": TINY_JPEG}]})
         if self.path == "/images/generations" and self.command == "POST":
             if self.headers.get("Authorization") != "Bearer test-openai-key-0123456789":
                 return self.reply(401, {})
@@ -283,7 +296,7 @@ def main():
         threading.Thread(target=metricool.serve_forever, daemon=True).start()
         env = dict(os.environ, ASPNETCORE_ENVIRONMENT="Development", ASPNETCORE_URLS=BASE, StoragePath=tmp, Publishing__Enabled="false", AI__ApiKey="", Bootstrap__Email="", Bootstrap__Password="", Logging__LogLevel__Default="Warning",
                    Metricool__BaseUrl=f"http://127.0.0.1:{metricool.server_port}", AI__BaseUrl=f"http://127.0.0.1:{metricool.server_port}", Metricool__UserToken="test-metricool-token", Metricool__UserId="777",
-                   Autopilot__IntervalSeconds="1", Autopilot__LiveCheckSeconds="2")
+                   Autopilot__IntervalSeconds="1", Autopilot__LiveCheckSeconds="2", AI__RequestsPerMinute="100")
         if SQLSERVER:
             assert SQLCMD, "TEST_SQLCMD is required with TEST_SQLSERVER"
             env["ConnectionStrings__SqlServer"] = f"{SQLSERVER.rstrip(';')};Database={DATABASE}"
@@ -505,6 +518,47 @@ def main():
             check(first["status"] == "Approved", "With publishing off, an approved Autopilot post waits for publishing to be turned on")
             creative = admin.call(f'/api/brands/{b["id"]}/creative', "POST", {"headline": "Every channel, one inbox", "kicker": "omnichannel"})
             check(creative["contentType"] == "image/jpeg" and jpeg_size(admin.raw(f'/api/assets/{creative["id"]}')) == (1080, 1080), "Hand-written posts can get a premium creative too")
+
+            # Design styles: saved theme designs, reference images and rules that every styled image follows.
+            jpeg = base64.b64decode(TINY_JPEG)
+            theme = admin.upload(f'/api/brands/{b["id"]}/assets', "theme.jpg", jpeg, "image/jpeg")
+            ref = admin.upload(f'/api/brands/{b["id"]}/assets', "product.jpg", jpeg, "image/jpeg")
+            other = admin.upload(f'/api/brands/{a["id"]}/assets', "other.jpg", jpeg, "image/jpeg")
+            style_in = {"name": "Navy 3D series", "layout": "overlay", "prompt": "", "avoid": "", "themeAssetIds": [theme["id"]], "referenceAssetIds": [ref["id"]], "logo": True}
+            editor.call(f'/api/brands/{b["id"]}/design-styles', "POST", style_in, expected=403)
+            admin.call(f'/api/brands/{b["id"]}/design-styles', "POST", dict(style_in, themeAssetIds=[], referenceAssetIds=[], prompt="short"), expected=400)
+            admin.call(f'/api/brands/{b["id"]}/design-styles', "POST", dict(style_in, themeAssetIds=[other["id"]]), expected=400)
+            admin.call(f'/api/brands/{b["id"]}/design-styles', "POST", dict(style_in, layout="full", themeAssetIds=[]), expected=400)
+            admin.call(f'/api/brands/{b["id"]}/design-styles', "POST", dict(style_in, themeAssetIds=[theme["id"]] * 9), expected=400)
+            check(True, "Design styles are admin-only and only use the brand's own images")
+            described = admin.call(f'/api/brands/{b["id"]}/design-styles/describe', "POST", {"themeAssetIds": [theme["id"]], "referenceAssetIds": [ref["id"]]})
+            check("glossy 3D" in described["style"] and described["avoid"] == "No red." and FakeMetricool.style_images == 2, "The AI describes a style from its uploaded images")
+            style = admin.call(f'/api/brands/{b["id"]}/design-styles', "POST", dict(style_in, prompt=described["style"], avoid=described["avoid"]))
+            admin.call(f'/api/brands/{b["id"]}/design-styles', "POST", style_in, expected=400)
+            listed = admin.call(f'/api/brands/{b["id"]}/design-styles')
+            check(len(listed) == 1 and listed[0]["id"] == style["id"] and not listed[0]["autopilot"], "Design styles are listed per brand (names are unique)")
+            styled = admin.call(f'/api/brands/{b["id"]}/creative', "POST", {"headline": "Every channel, one inbox", "kicker": "omnichannel", "styleId": style["id"]})
+            edit = FakeMetricool.edits[-1]
+            check(edit["images"] == 2 and edit["dataUrls"] and "glossy 3D" in edit["prompt"] and "No red." in edit["prompt"] and jpeg_size(admin.raw(f'/api/assets/{styled["id"]}')) == (1080, 1080), "A styled creative sends the style's images and rules, then sets the text on top")
+            full = admin.call(f'/api/brands/{b["id"]}/design-styles', "POST", dict(style_in, name="Full designs", layout="full", referenceAssetIds=[]))
+            admin.call(f'/api/brands/{b["id"]}/creative', "POST", {"headline": "Every channel, one inbox", "styleId": full["id"]})
+            check(FakeMetricool.edits[-1]["images"] == 1 and "Every channel, one inbox" in FakeMetricool.edits[-1]["prompt"], "A full-design style asks the AI to draw the whole post, headline included")
+            admin.call(f'/api/brands/{a["id"]}/creative', "POST", {"headline": "Wrong brand", "styleId": style["id"]}, expected=400)
+            check(True, "A brand's style cannot be used for another brand")
+            admin.call("/api/autopilot", "PUT", dict(config, designStyleIds=["nope"]), expected=400)
+            ap_styles = admin.call("/api/autopilot", "PUT", dict(config, designStyleIds=[style["id"], full["id"]]))
+            check(ap_styles["config"]["designStyleIds"] == [style["id"], full["id"]] and any(d["id"] == style["id"] for d in ap_styles["designStyles"]), "Autopilot can be set to use design styles")
+            admin.call(f'/api/brands/{b["id"]}/design-styles/{style["id"]}', "DELETE", expected=409)
+            check(True, "A style Autopilot uses cannot be deleted")
+            count = len(FakeMetricool.edits)
+            second = admin.call(f'/api/posts/{edited["id"]}/regenerate', "POST", {"part": "image", "version": edited["version"]})
+            check(len(FakeMetricool.edits) == count + 1, "A new image for an Autopilot post uses Autopilot's design style")
+            second = admin.call(f'/api/posts/{second["id"]}/regenerate', "POST", {"part": "image", "version": second["version"], "styleId": "none"})
+            check(len(FakeMetricool.edits) == count + 1, "A new image can also be made without a style")
+            admin.call("/api/autopilot", "PUT", config)
+            admin.call(f'/api/brands/{b["id"]}/design-styles/{full["id"]}', "DELETE")
+            renamed = admin.call(f'/api/brands/{b["id"]}/design-styles/{style["id"]}', "PUT", dict(style_in, name="Navy 3D v2", prompt="Navy, glossy, calm."))
+            check(renamed["name"] == "Navy 3D v2" and [x["name"] for x in admin.call(f'/api/brands/{b["id"]}/design-styles')] == ["Navy 3D v2"], "Design styles can be edited and deleted")
 
             # Analytics from Metricool.
             stats = admin.call(f'/api/brands/{b["id"]}/analytics?days=30')

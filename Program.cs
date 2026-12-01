@@ -43,11 +43,13 @@ builder.Services.AddAuthorization();
 // Reject missing or null JSON fields as 400s instead of failing later with a NullReferenceException.
 builder.Services.ConfigureHttpJsonOptions(o => { o.SerializerOptions.RespectNullableAnnotations = true; o.SerializerOptions.RespectRequiredConstructorParameters = true; });
 builder.Services.Configure<RouteHandlerOptions>(o => o.ThrowOnBadRequest = true);
+// AI requests per person per minute (AI:RequestsPerMinute, default 10).
+var aiPerMinute = builder.Configuration.GetValue("AI:RequestsPerMinute", 10);
 builder.Services.AddRateLimiter(o =>
 {
     o.RejectionStatusCode = 429;
     o.AddPolicy("login", ctx => RateLimitPartition.GetFixedWindowLimiter(ctx.Connection.RemoteIpAddress?.ToString() ?? "local", _ => new FixedWindowRateLimiterOptions { PermitLimit = 12, Window = TimeSpan.FromMinutes(1) }));
-    o.AddPolicy("ai", ctx => RateLimitPartition.GetFixedWindowLimiter(ctx.User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "anon", _ => new FixedWindowRateLimiterOptions { PermitLimit = 10, Window = TimeSpan.FromMinutes(1) }));
+    o.AddPolicy("ai", ctx => RateLimitPartition.GetFixedWindowLimiter(ctx.User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "anon", _ => new FixedWindowRateLimiterOptions { PermitLimit = aiPerMinute, Window = TimeSpan.FromMinutes(1) }));
 });
 builder.Services.AddHttpClient("external", c => c.Timeout = TimeSpan.FromMinutes(3));
 builder.Services.AddScoped<ContentService>();
@@ -62,6 +64,7 @@ PageFetcher.Register(builder.Services);
 builder.Services.AddHostedService<PublishingWorker>();
 builder.Services.AddSingleton<AutopilotSettings>();
 builder.Services.AddSingleton<AutopilotState>();
+builder.Services.AddSingleton<DesignStyles>();
 builder.Services.AddScoped<AutopilotService>();
 builder.Services.AddHostedService<AutopilotWorker>();
 var app = builder.Build();
@@ -261,7 +264,7 @@ api.MapPut("/posts/{id:int}/networks", async (int id, NetworksInput input, HttpC
     await db.SaveChangesAsync(); return post;
 });
 // A new premium image, or a whole new post (copy and image) on the same topic, for a post still being reviewed.
-api.MapPost("/posts/{id:int}/regenerate", async (int id, RegenerateInput input, HttpContext ctx, MarketingDb db, ContentService content, AutopilotSettings settings, AutopilotState autopilotState, AutopilotService autopilot) =>
+api.MapPost("/posts/{id:int}/regenerate", async (int id, RegenerateInput input, HttpContext ctx, MarketingDb db, ContentService content, AutopilotSettings settings, AutopilotState autopilotState, AutopilotService autopilot, DesignStyles styles) =>
 {
     var post = await Rules.Post(ctx, db, id); Rules.Require(input.Version == post.Version, "This post changed. Refresh and try again.", 409);
     Rules.Require(ctx.User.IsInRole("Admin") || ctx.User.IsInRole("Approver") || post.CreatedBy == Rules.UserId(ctx), "Approver access required.", 403);
@@ -280,8 +283,14 @@ api.MapPost("/posts/{id:int}/regenerate", async (int id, RegenerateInput input, 
         (headline, kicker, direction) = (copy.Headline, copy.Kicker, copy.Direction);
         autopilotState.Update(s => s.Posts[post.Id] = meta with { Kicker = kicker, Direction = direction });
     }
-    var asset = await content.PremiumCreative(brand, headline, kicker, direction, c.ImageStyle, c.LookNotes, c.Logo);
+    // The chosen design style, else the one this post was made with, else Autopilot's next style for the brand.
+    var styleId = input.StyleId is { Length: > 0 } chosenId ? chosenId : meta.StyleId;
+    var design = styleId == "none" ? null : styleId.Length > 0 ? styles.Find(styleId) : post.Autopilot ? autopilot.NextStyle(post.BrandId, c) : null;
+    Rules.Require(input.StyleId is not { Length: > 0 } || input.StyleId == "none" || design?.BrandId == post.BrandId, "Choose a design style of this brand.");
+    if (design?.BrandId != post.BrandId) design = null;
+    var asset = await content.PremiumCreative(brand, headline, kicker, direction, c.ImageStyle, c.LookNotes, c.Logo, default, design);
     autopilotState.AddSpend(ContentService.PremiumImageCost);
+    autopilotState.Update(s => s.Posts[post.Id] = (s.Posts.GetValueOrDefault(post.Id) ?? meta) with { StyleId = design?.Id ?? "" });
     post.AssetId = asset.Id;
     // Changed content needs a fresh approval.
     if (post.Status == "Approved") { post.Status = "InReview"; post.ApprovedBy = null; }
@@ -628,45 +637,82 @@ api.MapPost("/brands/{brandId:int}/generate-image", async (int brandId, Generate
     var brand = await Rules.Brand(ctx, db, brandId); Rules.Require(input.Brief.Length is > 5 and <= 4000, "Enter a creative brief between 6 and 4,000 characters."); return await service.Image(brand, input.Brief);
 }).RequireRateLimiting("ai");
 // A premium creative for a post written by hand: AI artwork with the headline, eyebrow and logo set on top.
-api.MapPost("/brands/{brandId:int}/creative", async (int brandId, CreativeInput input, HttpContext ctx, MarketingDb db, ContentService service, AutopilotSettings settings, AutopilotState autopilotState) =>
+api.MapPost("/brands/{brandId:int}/creative", async (int brandId, CreativeInput input, HttpContext ctx, MarketingDb db, ContentService service, AutopilotSettings settings, AutopilotState autopilotState, DesignStyles styles) =>
 {
     var brand = await Rules.Brand(ctx, db, brandId);
     Rules.Require(input.Headline.Trim().Length is > 0 and <= 110 && input.Kicker.Length <= 50 && input.Brief.Length <= 2000, "Add a headline (up to 110 characters) and keep the brief under 2,000 characters.");
     var c = settings.Current;
     Rules.Require(autopilotState.SpentThisMonth + ContentService.PremiumImageCost <= c.MonthlyBudget, $"This month's image budget ({c.MonthlyBudget:0.##} USD) is used up. An administrator can raise it under Settings, Autopilot.");
-    var asset = await service.PremiumCreative(brand, input.Headline.Trim(), input.Kicker.Trim(), input.Brief.Trim().Length > 0 ? input.Brief.Trim() : input.Headline.Trim(), AutopilotSettings.Styles.Contains(input.Style) ? input.Style : c.ImageStyle, c.LookNotes, c.Logo);
+    var design = input.StyleId.Length > 0 ? styles.Find(input.StyleId) : null;
+    Rules.Require(input.StyleId.Length == 0 || design?.BrandId == brandId, "Choose a design style of this brand.");
+    var asset = await service.PremiumCreative(brand, input.Headline.Trim(), input.Kicker.Trim(), input.Brief.Trim().Length > 0 ? input.Brief.Trim() : input.Headline.Trim(), AutopilotSettings.Styles.Contains(input.Style) ? input.Style : c.ImageStyle, c.LookNotes, c.Logo, default, design);
     autopilotState.AddSpend(ContentService.PremiumImageCost);
     return asset;
 }).RequireRateLimiting("ai");
-object AutopilotStatus(AutopilotSettings s, AutopilotState state, OpenAiSettings ai, AutopilotConfig? shown = null)
+// Design styles ("trained" image prompts): style rules plus theme designs and reference images, per brand.
+async Task<HashSet<string>> BrandImages(MarketingDb db, int brandId) => (await db.Assets.Where(a => a.BrandId == brandId && a.ContentType != "application/pdf").Select(a => a.Id).ToListAsync()).ToHashSet();
+api.MapGet("/brands/{brandId:int}/design-styles", async (int brandId, HttpContext ctx, MarketingDb db, DesignStyles styles, AutopilotSettings settings) =>
+{
+    await Rules.Brand(ctx, db, brandId); var chosen = settings.Current.DesignStyleIds;
+    return styles.ForBrand(brandId).Select(x => new { x.Id, x.BrandId, x.Name, x.Layout, x.Prompt, x.Avoid, x.ThemeAssetIds, x.ReferenceAssetIds, x.Logo, x.UpdatedAt, autopilot = chosen.Contains(x.Id) });
+});
+api.MapPost("/brands/{brandId:int}/design-styles", async (int brandId, DesignStyleInput input, HttpContext ctx, MarketingDb db, DesignStyles styles) =>
+{
+    Rules.Admin(ctx); await Rules.Brand(ctx, db, brandId); DesignStyles.Validate(input, await BrandImages(db, brandId));
+    var style = styles.Save(brandId, null, input);
+    db.Audit.Add(new AuditEntry { BrandId = brandId, UserId = Rules.UserId(ctx), Action = $"Design style \"{style.Name}\" created" }); await db.SaveChangesAsync(); return style;
+});
+api.MapPut("/brands/{brandId:int}/design-styles/{styleId}", async (int brandId, string styleId, DesignStyleInput input, HttpContext ctx, MarketingDb db, DesignStyles styles) =>
+{
+    Rules.Admin(ctx); await Rules.Brand(ctx, db, brandId); DesignStyles.Validate(input, await BrandImages(db, brandId));
+    var style = styles.Save(brandId, styleId, input);
+    db.Audit.Add(new AuditEntry { BrandId = brandId, UserId = Rules.UserId(ctx), Action = $"Design style \"{style.Name}\" updated" }); await db.SaveChangesAsync(); return style;
+});
+api.MapDelete("/brands/{brandId:int}/design-styles/{styleId}", async (int brandId, string styleId, HttpContext ctx, MarketingDb db, DesignStyles styles, AutopilotSettings settings) =>
+{
+    Rules.Admin(ctx); await Rules.Brand(ctx, db, brandId);
+    Rules.Require(!settings.Current.DesignStyleIds.Contains(styleId), "Autopilot uses this style. Untick it under Settings, Autopilot first.", 409);
+    styles.Delete(brandId, styleId); return Results.Ok();
+});
+api.MapPost("/brands/{brandId:int}/design-styles/describe", async (int brandId, DescribeStyleInput input, HttpContext ctx, MarketingDb db, ContentService service) =>
+{
+    Rules.Admin(ctx); var brand = await Rules.Brand(ctx, db, brandId);
+    var images = await BrandImages(db, brandId); var ids = (input.ThemeAssetIds ?? []).Concat(input.ReferenceAssetIds ?? []).ToArray();
+    Rules.Require(ids.Length is > 0 and <= DesignStyles.MaxImages && ids.All(images.Contains), "Upload a theme design or reference image first.");
+    var (style, avoid) = await service.DescribeStyle(brand, input.ThemeAssetIds ?? [], input.ReferenceAssetIds ?? []);
+    return new { style, avoid };
+}).RequireRateLimiting("ai");
+object AutopilotStatus(AutopilotSettings s, AutopilotState state, OpenAiSettings ai, DesignStyles styles, AutopilotConfig? shown = null)
 {
     var d = state.Read();
     return new
     {
         config = shown ?? s.Current, saved = s.Saved, aiConfigured = ai.Configured, spentThisMonth = d.Spend.GetValueOrDefault(AutopilotState.Month(DateTime.UtcNow)), imageCost = ContentService.PremiumImageCost,
-        message = d.Message, messageAt = d.MessageAt, running = d.Requested, lastRun = d.LastRun, styles = AutopilotSettings.Styles, zones = AutopilotSettings.Zones
+        message = d.Message, messageAt = d.MessageAt, running = d.Requested, lastRun = d.LastRun, styles = AutopilotSettings.Styles, zones = AutopilotSettings.Zones,
+        designStyles = styles.All().OrderBy(x => x.Name).Select(x => new { x.Id, x.Name, x.BrandId, x.Layout, cover = x.Images.FirstOrDefault() ?? "" })
     };
 }
-api.MapGet("/autopilot", async (HttpContext ctx, MarketingDb db, AutopilotSettings s, AutopilotState state, OpenAiSettings ai) =>
+api.MapGet("/autopilot", async (HttpContext ctx, MarketingDb db, AutopilotSettings s, AutopilotState state, OpenAiSettings ai, DesignStyles styles) =>
 {
     Rules.Approver(ctx);
-    if (s.Saved) return AutopilotStatus(s, state, ai);
+    if (s.Saved) return AutopilotStatus(s, state, ai, styles);
     // Until settings are saved, suggest the Zapim brand (the team's choice in the Autopilot form).
     var zapim = await db.Brands.Where(b => b.Name == "Zapim").Select(b => b.Id).ToArrayAsync();
-    return AutopilotStatus(s, state, ai, s.Current with { BrandIds = zapim });
+    return AutopilotStatus(s, state, ai, styles, s.Current with { BrandIds = zapim });
 });
-api.MapPut("/autopilot", async (AutopilotConfig input, HttpContext ctx, MarketingDb db, AutopilotSettings s, AutopilotState state, OpenAiSettings ai) =>
+api.MapPut("/autopilot", async (AutopilotConfig input, HttpContext ctx, MarketingDb db, AutopilotSettings s, AutopilotState state, OpenAiSettings ai, DesignStyles styles) =>
 {
-    Rules.Admin(ctx); s.Save(input, await db.Brands.Select(b => b.Id).ToArrayAsync());
+    Rules.Admin(ctx); Rules.Require(input.DesignStyleIds.All(id => styles.Find(id) is not null), "One of the chosen design styles no longer exists. Refresh and choose again.");
+    s.Save(input, await db.Brands.Select(b => b.Id).ToArrayAsync());
     db.Audit.AddRange((input.BrandIds.Length > 0 ? input.BrandIds : await db.Brands.Select(b => b.Id).ToArrayAsync()).Select(b => new AuditEntry { BrandId = b, UserId = Rules.UserId(ctx), Action = input.Paused ? "Autopilot settings saved (paused)" : "Autopilot settings saved (on)" }));
-    await db.SaveChangesAsync(); return AutopilotStatus(s, state, ai);
+    await db.SaveChangesAsync(); return AutopilotStatus(s, state, ai, styles);
 });
-api.MapPost("/autopilot/run", async (AutopilotRunInput input, HttpContext ctx, MarketingDb db, AutopilotSettings s, AutopilotState state, OpenAiSettings ai) =>
+api.MapPost("/autopilot/run", async (AutopilotRunInput input, HttpContext ctx, MarketingDb db, AutopilotSettings s, AutopilotState state, OpenAiSettings ai, DesignStyles styles) =>
 {
     Rules.Admin(ctx); await Rules.Brand(ctx, db, input.BrandId);
     Rules.Require(ai.Configured, "Add an OpenAI API key under Settings first.");
     state.Update(x => { if (!x.Requested.Contains(input.BrandId)) x.Requested.Add(input.BrandId); });
-    return AutopilotStatus(s, state, ai);
+    return AutopilotStatus(s, state, ai, styles);
 });
 // Analytics from Metricool for one brand: follower and reach figures per network, best times to post, and published posts
 // with their metrics (matched to Studio posts through their public links).
@@ -761,8 +807,9 @@ public record PlanDate(string Date, string Platform, string Note = "");
 public record TransitionInput(string Action, int Version, DateTime? ScheduledAt = null, string Note = "");
 public record MetricoolInput(string BlogId);
 public record NetworksInput(string[] Networks, int Version);
-public record RegenerateInput(string Part, int Version);
-public record CreativeInput(string Headline, string Kicker = "", string Brief = "", string Style = "");
+public record RegenerateInput(string Part, int Version, string StyleId = "");
+public record CreativeInput(string Headline, string Kicker = "", string Brief = "", string Style = "", string StyleId = "");
+public record DescribeStyleInput(string[]? ThemeAssetIds, string[]? ReferenceAssetIds);
 public record AutopilotRunInput(int BrandId);
 public record MetricoolSettingsInput(string UserId, string Token = "");
 public record WebsiteInput(string BaseUrl, string ApiKey = "");

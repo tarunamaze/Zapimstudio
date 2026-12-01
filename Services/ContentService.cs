@@ -256,6 +256,21 @@ public class ContentService(IHttpClientFactory factory, OpenAiSettings ai, Marke
     {
         using var request = Request("images/generations", openAi);
         request.Content = JsonContent.Create(new { model = openAi.ImageModel, prompt = prompt[..Math.Min(prompt.Length, 30000)], size = "1024x1024", quality, output_format = "jpeg", n = 1 });
+        return await SendImage(request, openAi, ct);
+    }
+    // A new image guided by reference pictures (a design style's theme designs and references), through the edits endpoint.
+    private async Task<byte[]> ImageFromReferences(OpenAiCredentials openAi, string prompt, IReadOnlyList<byte[]> references, string quality, CancellationToken ct = default)
+    {
+        using var request = Request("images/edits", openAi);
+        request.Content = JsonContent.Create(new
+        {
+            model = openAi.ImageModel, prompt = prompt[..Math.Min(prompt.Length, 30000)], size = "1024x1024", quality, output_format = "jpeg", n = 1,
+            images = references.Select(r => new { image_url = "data:image/jpeg;base64," + Convert.ToBase64String(r) }).ToArray()
+        });
+        return await SendImage(request, openAi, ct);
+    }
+    private async Task<byte[]> SendImage(HttpRequestMessage request, OpenAiCredentials openAi, CancellationToken ct)
+    {
         using var response = await factory.CreateClient("external").SendAsync(request, ct);
         if (!response.IsSuccessStatusCode)
         {
@@ -275,9 +290,10 @@ public class ContentService(IHttpClientFactory factory, OpenAiSettings ai, Marke
 
     // A finished premium creative: AI artwork in the brand's world with the headline, eyebrow, logo and website set
     // on top as real text (style "art"); a realistic photo with no text ("photo"); or a design drawn entirely by the AI ("ai").
-    public async Task<Asset> PremiumCreative(Brand brand, string headline, string kicker, string direction, string style = "art", string lookNotes = "", bool logo = true, CancellationToken ct = default)
+    public async Task<Asset> PremiumCreative(Brand brand, string headline, string kicker, string direction, string style = "art", string lookNotes = "", bool logo = true, CancellationToken ct = default, DesignStyle? design = null)
     {
         var openAi = Key("make premium creatives");
+        if (design is not null) return await StyledCreative(openAi, brand, headline, kicker, direction, design, ct);
         var palette = $"Brand colour {brand.Color}, deep blues, violet and pink accents, clean modern light.";
         var look = lookNotes.Trim().Length > 0 ? $" Also: {lookNotes.Trim()}." : "";
         var prompt = style switch
@@ -294,6 +310,77 @@ public class ContentService(IHttpClientFactory factory, OpenAiSettings ai, Marke
             final = Creative.Compose(art, logoBytes, brand.Name, brand.Color, brand.Website, headline, kicker);
         }
         return await storage.Save(db, brand.Id, final, "premium-creative.jpg");
+    }
+
+    // A creative in a saved design style: its theme designs and reference images go to the image model with the post's idea.
+    private async Task<Asset> StyledCreative(OpenAiCredentials openAi, Brand brand, string headline, string kicker, string direction, DesignStyle design, CancellationToken ct)
+    {
+        var themes = await ReadImages(design.ThemeAssetIds, brand.Id, ct);
+        var references = await ReadImages(design.ReferenceAssetIds, brand.Id, ct);
+        var logoBytes = design.Logo && brand.LogoAssetId.Length > 0 && File.Exists(storage.AssetPath(brand.LogoAssetId)) ? await File.ReadAllBytesAsync(storage.AssetPath(brand.LogoAssetId), ct) : null;
+        var rules = (design.Prompt.Length > 0 ? $" Style rules: {design.Prompt}." : "") + (design.Avoid.Length > 0 ? $" Never: {design.Avoid}." : "");
+        var images = new List<byte[]>();
+        string order = "";
+        if (themes.Count > 0) { order += $" Images 1-{themes.Count} are the brand's approved theme designs: match their visual style exactly (composition, colour palette, lighting, rendering, shapes, graphic elements, spacing and mood)."; images.AddRange(themes); }
+        if (references.Count > 0) { order += $" Images {images.Count + 1}-{images.Count + references.Count} are reference images: reuse their subjects, objects, textures or mood where they fit the topic."; images.AddRange(references); }
+        byte[] final;
+        if (design.Layout == "full")
+        {
+            if (logoBytes is not null) { images.Add(Creative.Shrink(logoBytes)); order += $" Image {images.Count} is the brand logo: place it exactly as the theme designs place a logo, unchanged."; }
+            var prompt = $"Create a new finished square social media post for {brand.Name} in exactly the same design system as the theme designs, as if it were the next post in the same series.{order} " +
+                $"Headline printed exactly as: \"{headline}\". Small eyebrow text: \"{kicker}\". {(brand.Website.Length > 0 ? $"Website line: \"{new Uri(brand.Website).Host}\". " : "")}Topic and visual idea: {direction}.{rules} " +
+                "Do not copy the theme designs' own words. Spell every word exactly as given and add no other text, no fake logos, no statistics, no customer names, no prices.";
+            final = await ImageFromReferences(openAi, prompt, images, "high", ct);
+        }
+        else
+        {
+            var prompt = $"Create new artwork for a {brand.Name} social post, in the same visual style as the attached images, as if it were the next image in the same series.{order} Subject: {direction}.{rules} " +
+                "Keep the lower half calmer and darker so a headline can sit there. Absolutely no text, letters, numbers, logos, watermarks or UI with readable words.";
+            var art = images.Count > 0 ? await ImageFromReferences(openAi, prompt, images, "high", ct) : await ImageBytes(openAi, prompt, "high", ct);
+            final = Creative.Compose(art, logoBytes, brand.Name, brand.Color, brand.Website, headline, kicker);
+        }
+        return await storage.Save(db, brand.Id, final, $"premium-{Slug(design.Name)}.jpg");
+    }
+    private static string Slug(string name) => Regex.Replace(name.ToLowerInvariant(), "[^a-z0-9]+", "-").Trim('-') is { Length: > 0 } s ? s[..Math.Min(s.Length, 40)] : "style";
+    // A style's pictures, shrunk to JPEG of at most 1024 px (smaller requests, same guidance); missing files are skipped.
+    private async Task<List<byte[]>> ReadImages(IEnumerable<string> ids, int brandId, CancellationToken ct)
+    {
+        var list = new List<byte[]>();
+        foreach (var id in ids)
+        {
+            var asset = await db.Assets.FindAsync([id], ct);
+            if (asset is null || asset.BrandId != brandId || asset.ContentType == "application/pdf" || !File.Exists(storage.AssetPath(id))) continue;
+            list.Add(Creative.Shrink(await File.ReadAllBytesAsync(storage.AssetPath(id), ct)));
+        }
+        return list;
+    }
+
+    // Reads a style's images with the text model and writes the style rules an image model should follow.
+    public async Task<(string Style, string Avoid)> DescribeStyle(Brand brand, IEnumerable<string> themeIds, IEnumerable<string> referenceIds, CancellationToken ct = default)
+    {
+        var openAi = Key("describe a design style");
+        var images = (await ReadImages(themeIds, brand.Id, ct)).Concat(await ReadImages(referenceIds, brand.Id, ct)).ToList();
+        Rules.Require(images.Count > 0, "Upload a theme design or reference image first.");
+        var content = new List<object> { new { type = "input_text", text = $"Brand: {brand.Name}. These are the brand's social post designs and reference images. Write the style rules an image model must follow to make new posts that look like the same series." } };
+        content.AddRange(images.Select(i => (object)new { type = "input_image", image_url = "data:image/jpeg;base64," + Convert.ToBase64String(Creative.Shrink(i, 768)), detail = "low" }));
+        var schema = new { type = "object", additionalProperties = false, required = new[] { "style", "avoid" }, properties = new { style = new { type = "string" }, avoid = new { type = "string" } } };
+        using var request = Request("responses", openAi);
+        request.Content = JsonContent.Create(new
+        {
+            model = openAi.TextModel, store = false,
+            instructions = "You are a senior art director. Describe only what is visible: layout and composition, where the headline, logo and other elements sit, colour palette with hex estimates, background treatment, illustration or photo style, lighting, shapes and graphic devices, typography style (not the words), and mood. " +
+                "style: 6-10 short imperative sentences, under 1,200 characters. avoid: things that would break this look, one short sentence. Never quote or copy the text printed in the images.",
+            input = new object[] { new { role = "user", content } },
+            text = new { format = new { type = "json_schema", name = "design_style", strict = true, schema } }
+        });
+        using var response = await factory.CreateClient("external").SendAsync(request, ct);
+        Rules.Require(response.IsSuccessStatusCode, $"Describing the style failed ({(int)response.StatusCode}). The text model ({openAi.TextModel}) must accept images; check it under Settings.", 502);
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+        var output = document.RootElement.GetProperty("output").EnumerateArray().Where(x => x.TryGetProperty("type", out var t) && t.GetString() == "message")
+            .SelectMany(x => x.GetProperty("content").EnumerateArray()).FirstOrDefault(x => x.GetProperty("type").GetString() == "output_text");
+        Rules.Require(output.ValueKind != JsonValueKind.Undefined, "The model did not describe the style. Try again.", 502);
+        using var r = JsonDocument.Parse(output.GetProperty("text").GetString()!);
+        return (Text(r.RootElement, "style", 3000), Text(r.RootElement, "avoid", 1000));
     }
 
     // One Autopilot post on a chosen topic: a single caption for all the networks it goes to, plus the creative's words and art direction.

@@ -103,6 +103,22 @@ public static class Creative
         return data.ToArray();
     }
 
+    // A picture as a JPEG no larger than max pixels on its longest side (transparent areas become white), for sending to the AI.
+    public static byte[] Shrink(byte[] bytes, int max = 1024)
+    {
+        using var source = SKBitmap.Decode(bytes);
+        if (source is null) return bytes;
+        var k = Math.Min(1f, (float)max / Math.Max(source.Width, source.Height));
+        int w = Math.Max(1, (int)(source.Width * k)), h = Math.Max(1, (int)(source.Height * k));
+        using var surface = SKSurface.Create(new SKImageInfo(w, h, SKColorType.Rgba8888, SKAlphaType.Premul));
+        surface.Canvas.Clear(SKColors.White);
+        using var image = SKImage.FromBitmap(source);
+        surface.Canvas.DrawImage(image, new SKRect(0, 0, w, h), new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear));
+        using var snapshot = surface.Snapshot();
+        using var data = snapshot.Encode(SKEncodedImageFormat.Jpeg, 88);
+        return data.ToArray();
+    }
+
     private static void Fill(SKCanvas canvas, SKPoint from, SKPoint to, SKColor[] colors, float[]? stops = null)
     {
         using var paint = new SKPaint { Shader = SKShader.CreateLinearGradient(from, to, colors, stops, SKShaderTileMode.Clamp) };

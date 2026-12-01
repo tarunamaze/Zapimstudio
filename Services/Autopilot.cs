@@ -24,6 +24,8 @@ public record AutopilotConfig
     public bool Logo { get; init; } = true;
     public decimal MonthlyBudget { get; init; } = 30;
     public string LookNotes { get; init; } = "";
+    // Design styles (Design styles page) Autopilot draws images in; several for one brand are taken in turn. None: ImageStyle.
+    public string[] DesignStyleIds { get; init; } = [];
     public int Hashtags { get; init; } = 5;
     public string FixedTags { get; init; } = "";
     public string Language { get; init; } = "English";
@@ -62,7 +64,7 @@ public class AutopilotSettings(Storage storage, IDataProtectionProvider protecti
         var networks = ContentService.Platforms.Where(c.Networks.Contains).ToArray();
         Rules.Require(c.NetworkMode == "all" || networks.Length > 0, "Choose at least one network.");
         Rules.Require(c.BrandIds.All(knownBrands.Contains), "Unknown brand.");
-        var saved = c with { Times = times.OrderBy(t => t).ToArray(), Themes = themes, SkipDates = skip, Networks = networks, BrandIds = c.BrandIds.Distinct().ToArray(), Language = c.Language.Trim(), UpdatedAt = DateTime.UtcNow };
+        var saved = c with { Times = times.OrderBy(t => t).ToArray(), Themes = themes, SkipDates = skip, Networks = networks, BrandIds = c.BrandIds.Distinct().ToArray(), DesignStyleIds = c.DesignStyleIds.Distinct().Take(60).ToArray(), Language = c.Language.Trim(), UpdatedAt = DateTime.UtcNow };
         Write(saved);
         return saved;
     }
@@ -100,7 +102,7 @@ public class AutopilotSettings(Storage storage, IDataProtectionProvider protecti
     }
 }
 
-public record AutopilotPostMeta(string Topic, string Kicker, string Direction, DateTime CreatedAt);
+public record AutopilotPostMeta(string Topic, string Kicker, string Direction, DateTime CreatedAt, string StyleId = "");
 public class AutopilotStateData
 {
     public Dictionary<int, string> LastRun { get; set; } = [];
@@ -142,8 +144,16 @@ public class AutopilotState(Storage storage)
     public void Note(string message) => Update(s => { s.Message = message.Length > 400 ? message[..400] : message; s.MessageAt = DateTime.UtcNow; });
 }
 
-public class AutopilotService(MarketingDb db, AutopilotSettings settings, AutopilotState state, ContentService content, MetricoolClient metricool, MetricoolSettings metricoolSettings, IConfiguration config)
+public class AutopilotService(MarketingDb db, AutopilotSettings settings, AutopilotState state, ContentService content, MetricoolClient metricool, MetricoolSettings metricoolSettings, IConfiguration config, DesignStyles styles)
 {
+    // The brand's next design style from those chosen for Autopilot: the one used least in recent Autopilot posts.
+    public DesignStyle? NextStyle(int brandId, AutopilotConfig c)
+    {
+        var chosen = c.DesignStyleIds.Select(styles.Find).OfType<DesignStyle>().Where(s => s.BrandId == brandId).ToList();
+        if (chosen.Count == 0) return null;
+        var used = state.Read().Posts.Values.GroupBy(m => m.StyleId).ToDictionary(g => g.Key, g => g.Count());
+        return chosen.OrderBy(s => used.GetValueOrDefault(s.Id)).ThenBy(s => Array.IndexOf(c.DesignStyleIds, s.Id)).First();
+    }
     public const int MaxPerRun = 14;
 
     // The networks a brand's Autopilot posts go to: all networks connected in Metricool, or the chosen ones that are connected.
@@ -190,7 +200,8 @@ public class AutopilotService(MarketingDb db, AutopilotSettings settings, Autopi
             var local = TimeZoneInfo.ConvertTimeFromUtc(slot, zone);
             var topic = Topic(c, state.Read().Topics.GetValueOrDefault(brandId) ?? [], DateOnly.FromDateTime(local));
             var copy = await content.AutopilotCopy(brand, topic, networks, local, c, ct);
-            var asset = await content.PremiumCreative(brand, copy.Headline, copy.Kicker, copy.Direction, c.ImageStyle, c.LookNotes, c.Logo, ct);
+            var design = NextStyle(brandId, c);
+            var asset = await content.PremiumCreative(brand, copy.Headline, copy.Kicker, copy.Direction, c.ImageStyle, c.LookNotes, c.Logo, ct, design);
             state.AddSpend(ContentService.PremiumImageCost);
             var caption = copy.Caption.Length > Rules.CaptionLimit(networks) ? copy.Caption[..Rules.CaptionLimit(networks)] : copy.Caption;
             var post = new Post { BrandId = brandId, CreatedBy = Post.AutopilotUser, Title = copy.Title[..Math.Min(copy.Title.Length, 160)], Platform = string.Join(',', networks), Caption = caption, AssetId = asset.Id, Status = "InReview", ScheduledAt = slot };
@@ -201,7 +212,7 @@ public class AutopilotService(MarketingDb db, AutopilotSettings settings, Autopi
             state.Update(s =>
             {
                 (s.Topics.TryGetValue(brandId, out var t) ? t : s.Topics[brandId] = [])[topic] = DateOnly.FromDateTime(local).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-                s.Posts[post.Id] = new AutopilotPostMeta(topic, copy.Kicker, copy.Direction, DateTime.UtcNow);
+                s.Posts[post.Id] = new AutopilotPostMeta(topic, copy.Kicker, copy.Direction, DateTime.UtcNow, design?.Id ?? "");
                 foreach (var old in s.Posts.Where(p => p.Value.CreatedAt < DateTime.UtcNow.AddDays(-90)).Select(p => p.Key).ToList()) s.Posts.Remove(old);
             });
             created++;

@@ -69,6 +69,12 @@ locally), plain HTML/CSS/JS front end in `wwwroot` (no build step). See `README.
 - Premium creatives: GPT image artwork (default `gpt-image-2.6-flare`; gpt-image-1 was shut down 23 Oct 2026) (high quality, counted at $0.17 against the monthly budget) composed on the
   server with SkiaSharp (`Services/Creative.cs`) into a 1080×1080 JPEG with headline, eyebrow, logo chip and website as
   real text; fonts are static files in `Fonts/` (woff2 in wwwroot can't be used by Skia).
+- Design styles (Design styles page, `Services/DesignStyles.cs`, `wwwroot/design-styles.js`): per-brand saved image
+  styles in `design-styles.json` (storage folder): style rules, "never" notes, up to 8 theme designs/reference images (brand
+  assets). Styled images go through OpenAI `images/edits` with the pictures as JPEG data URLs (shrunk to 1024 px);
+  layout `overlay` = AI art + `Creative.Compose` text, `full` = AI draws the whole post. "Describe from images" sends
+  them to the text model (Responses API `input_image`). Autopilot uses ticked styles (`DesignStyleIds`), least-used
+  first; the style used is kept per post in `autopilot-state.json`. Not model training: OpenAI has none for images.
 - Metricool also feeds: live confirmation (`GET /v2/scheduler/posts/{id}` every 10 minutes for 7 days after sending),
   and Reports → Social analytics (`/v2/analytics/timelines`, `/v2/analytics/brand-summary/posts`,
   `/v2/scheduler/besttimes/{network}`). The full spec is at https://app.metricool.com/api/swagger.json.
