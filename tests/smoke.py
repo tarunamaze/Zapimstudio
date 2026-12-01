@@ -543,6 +543,19 @@ def main():
             full = admin.call(f'/api/brands/{b["id"]}/design-styles', "POST", dict(style_in, name="Full designs", layout="full", referenceAssetIds=[]))
             admin.call(f'/api/brands/{b["id"]}/creative', "POST", {"headline": "Every channel, one inbox", "styleId": full["id"]})
             check(FakeMetricool.edits[-1]["images"] == 1 and "Every channel, one inbox" in FakeMetricool.edits[-1]["prompt"], "A full-design style asks the AI to draw the whole post, headline included")
+            # Master prompt: brand-wide art direction added to every premium image of the brand.
+            master_in = {"prompt": "Premium B2B look. Primary purple #6F4DC3, lavender, white. Real people at work with clean glass UI cards.", "avoid": "No hacker themes."}
+            editor.call(f'/api/brands/{b["id"]}/design-master', "PUT", master_in, expected=403)
+            admin.call(f'/api/brands/{b["id"]}/design-master', "PUT", {"prompt": "x" * 10001}, expected=400)
+            saved = admin.call(f'/api/brands/{b["id"]}/design-master', "PUT", master_in)
+            check(saved["prompt"] == master_in["prompt"] and admin.call(f'/api/brands/{b["id"]}/design-master')["avoid"] == "No hacker themes." and admin.call(f'/api/brands/{a["id"]}/design-master')["prompt"] == "", "A master prompt is saved per brand by an admin")
+            admin.call(f'/api/brands/{b["id"]}/creative', "POST", {"headline": "Every channel, one inbox", "kicker": "omnichannel"})
+            plain = [r for r in FakeMetricool.requests if r["path"] == "/images/generations"][-1]["body"]["prompt"]
+            check("#6F4DC3" in plain and "No hacker themes." in plain and "deep blues" not in plain, "Premium images follow the brand's master prompt instead of the default palette")
+            admin.call(f'/api/brands/{b["id"]}/creative', "POST", {"headline": "Every channel, one inbox", "styleId": style["id"]})
+            check("#6F4DC3" in FakeMetricool.edits[-1]["prompt"] and "glossy 3D" in FakeMetricool.edits[-1]["prompt"], "Styled images get the master prompt as well as the style's rules")
+            cleared = admin.call(f'/api/brands/{b["id"]}/design-master', "PUT", {"prompt": "", "avoid": ""})
+            check(cleared["prompt"] == "" and admin.call(f'/api/brands/{b["id"]}/design-master')["prompt"] == "", "An empty master prompt removes it")
             admin.call(f'/api/brands/{a["id"]}/creative', "POST", {"headline": "Wrong brand", "styleId": style["id"]}, expected=400)
             check(True, "A brand's style cannot be used for another brand")
             admin.call("/api/autopilot", "PUT", dict(config, designStyleIds=["nope"]), expected=400)

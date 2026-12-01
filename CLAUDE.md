@@ -75,6 +75,10 @@ locally), plain HTML/CSS/JS front end in `wwwroot` (no build step). See `README.
   layout `overlay` = AI art + `Creative.Compose` text, `full` = AI draws the whole post. "Describe from images" sends
   them to the text model (Responses API `input_image`). Autopilot uses ticked styles (`DesignStyleIds`), least-used
   first; the style used is kept per post in `autopilot-state.json`. Not model training: OpenAI has none for images.
+- Master prompt (Design styles page, top panel): per-brand art direction in `design-master.json` (`DesignStyles.Master`),
+  added by `ContentService.MasterBrief` to every premium/AI image of the brand (styled or not) and passed to Autopilot's
+  art direction as `visualBrief`. With a master prompt the default palette line is dropped. All image prompts also carry
+  `DesignerLook` (designer-made, no hacker/neon/robot sci-fi). Styled images treat attached pictures as a style guide only.
 - Metricool also feeds: live confirmation (`GET /v2/scheduler/posts/{id}` every 10 minutes for 7 days after sending),
   and Reports → Social analytics (`/v2/analytics/timelines`, `/v2/analytics/brand-summary/posts`,
   `/v2/scheduler/besttimes/{network}`). The full spec is at https://app.metricool.com/api/swagger.json.

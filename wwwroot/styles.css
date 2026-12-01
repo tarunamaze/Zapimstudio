@@ -593,6 +593,9 @@ dialog::backdrop{background:rgba(8,16,32,.45);backdrop-filter:blur(4px)}
 .ds-pick-card small{color:var(--muted);font-size:11px}
 .ds-pick-card:hover,.ds-pick-card.current{border-color:var(--primary-2);background:var(--soft)}
 #ds-brand{max-width:260px}
+.ds-master{margin-bottom:22px}
+.ds-master .panel-head{align-items:flex-start}
+.ds-master textarea{font-size:13.5px;line-height:1.6}
 @media (max-width:640px){.ds-grid{grid-template-columns:minmax(0,1fr)}#ds-brand{max-width:none}.ds-pick{grid-template-columns:repeat(2,minmax(0,1fr))}}
 
 /* Icons: one 24px line set, drawn as masks so each icon takes the text colour and a fixed size. */

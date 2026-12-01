@@ -1,21 +1,29 @@
 // Design styles page: saved image styles ("trained prompts") per brand. Each style has theme designs and reference images
 // (uploaded to the brand) plus written style rules; Premium creative, "New image" and Autopilot draw images in a style.
 // Loaded before app.js; uses its helpers at run time.
-const DS_LAYOUTS={overlay:['AI artwork + Studio text','The AI paints artwork in this style; Studio sets the headline, logo and website as clean, correctly spelled text.'],full:['AI draws the whole post','The AI copies the theme designs completely, headline included. Closest to your designs; check the spelling in each image.']};
+const DS_LAYOUTS={overlay:['AI artwork + Studio text','The AI paints artwork in this style; Studio sets the headline, logo and website as clean, correctly spelled text.'],full:['AI draws the whole post','The AI draws the whole post in the look of the theme designs, headline included, with a new scene each time. Check the spelling in each image.']};
 function dsBrand(){return state.dsBrand||state.brand||state.brands[0]?.id;}
 function stylesPage(){
   return heading('Same look, every post.','Teach the image AI your designs once. Every premium image, including Autopilot\'s, then follows the style you pick.',admin()?button('<i class="i i-plus"></i> New design style','ds-new','','primary'):'')+
-  `<section class="panel"><div class="panel-head wrap"><h2>Design styles</h2><select id="ds-brand" aria-label="Brand">${brandOptions(dsBrand())}</select></div><div id="ds-body"><p class="hint"><span class="spinner small"></span> Loading styles…</p></div></section>
+  `<section class="panel ds-master"><div class="panel-head wrap"><div><h2>Master prompt</h2><p class="hint" style="margin:4px 0 0">The brand's art direction. Added to every premium image of this brand, including Autopilot's, with or without a design style.</p></div><select id="ds-brand" aria-label="Brand">${brandOptions(dsBrand())}</select></div><div id="ds-master-body"><p class="hint"><span class="spinner small"></span> Loading…</p></div></section>
+  <section class="panel"><div class="panel-head wrap"><h2>Design styles</h2><span class="hint">Optional looks with your own theme designs and reference images</span></div><div id="ds-body"><p class="hint"><span class="spinner small"></span> Loading styles…</p></div></section>
   <section class="panel ds-how"><h2>How it works</h2><ol><li><strong>Upload theme designs:</strong> 2–5 finished posts that show the look you want (layout, colours, graphics).</li><li><strong>Add reference images</strong> (optional): products, people, textures or objects the images may use.</li><li>Press <strong><i class="i i-sparkles"></i> Describe from images</strong> so the AI writes the style rules, then adjust them.</li><li><strong>Test</strong> the style, then tick it under <strong>Settings → Autopilot</strong> so every daily post uses it.</li></ol><p class="hint">This is not model training: OpenAI does not offer training for image models. Studio sends your saved images and rules with every image request, which keeps posts in the same series. Images with references cost a little more than plain ones.</p></section>`;
 }
 async function loadStyles(){
   const id=Number(dsBrand());if(!id)return;state.dsBrand=id;
+  api(`/brands/${id}/design-master`).then(m=>{if($('#ds-master-body')&&Number($('#ds-brand').value)===id)$('#ds-master-body').innerHTML=dsMaster(m);}).catch(e=>{if($('#ds-master-body'))$('#ds-master-body').innerHTML=`<div class="notice warning">${esc(e.message)}</div>`;});
   try{const list=await api(`/brands/${id}/design-styles`);state.dsList=list;(state.dsCache||={})[id]=list;if($('#ds-body')&&Number($('#ds-brand').value)===id)$('#ds-body').innerHTML=stylesGrid(list);}
   catch(e){if($('#ds-body'))$('#ds-body').innerHTML=`<div class="notice warning">${esc(e.message)}</div>`;}
 }
 const dsImg=(id,cls='ds-thumb')=>`<img class="${cls}" src="/api/assets/${esc(id)}" alt="" loading="lazy">`;
+const DS_MASTER_HINT='e.g. Premium B2B SaaS look. Palette: primary purple #6F4DC3, lavender #B182F3, white. Bright, airy scenes with realistic photography of real people at work, blended with clean glass UI cards. Bold black sans-serif headlines with one word in purple. Logo top-left. Plenty of white space. Every post gets its own scene.';
+function dsMaster(m){
+  const on=!!m.prompt,when=m.updatedAt&&!m.updatedAt.startsWith('0001')?` · saved ${date(m.updatedAt)}`:'';
+  if(!admin())return on?`<p class="ds-prompt" style="-webkit-line-clamp:8">${esc(m.prompt)}</p>`:'<p class="hint">No master prompt yet. An administrator can add one.</p>';
+  return `<form id="ds-master-form">${area('Master visual prompt <small>Colours, typography, layout, people, mood, quality</small>','ds-m-prompt',m.prompt,`rows="12" maxlength="10000" placeholder="${esc(DS_MASTER_HINT)}"`)}${area('Never <small>Looks the brand does not want</small>','ds-m-avoid',m.avoid,'rows="3" maxlength="3000" placeholder="e.g. Hacker or cyber themes, dark neon scenes, robots, blue sci-fi, clutter, tiny text, fake-looking AI faces."')}<div class="row between wrap"><span class="hint">${on?'<span class="status Approved">In use</span>':'<span class="status">Not set</span>'} <span id="ds-m-count">${(m.prompt||'').length.toLocaleString()}</span> / 10,000 characters${when}</span><button class="btn primary" type="submit">Save master prompt</button></div></form>`;
+}
 function stylesGrid(list){
-  if(!list.length)return `<div class="ds-empty"><p><strong>No design styles for ${esc(byBrand(dsBrand())?.name)} yet.</strong></p><p class="hint">Without a style, images use the general look chosen under Settings → Autopilot.</p>${admin()?button('<i class="i i-plus"></i> New design style','ds-new','','primary'):''}</div>`;
+  if(!list.length)return `<div class="ds-empty"><p><strong>No design styles for ${esc(byBrand(dsBrand())?.name)} yet.</strong></p><p class="hint">Without a style, images follow the master prompt above and the image style chosen under Settings → Autopilot.</p>${admin()?button('<i class="i i-plus"></i> New design style','ds-new','','primary'):''}</div>`;
   return `<div class="ds-grid">${list.map(s=>{const imgs=[...s.themeAssetIds,...s.referenceAssetIds];return `<article class="ds-card"><div class="ds-cover">${imgs.slice(0,3).map(i=>dsImg(i)).join('')||'<span class="ds-noimg">Text rules only</span>'}</div><div class="ds-info"><div class="row between"><h3>${esc(s.name)}</h3>${s.autopilot?'<span class="ap-chip"><i class="i i-sparkles"></i> Autopilot</span>':''}</div><p class="hint">${esc(DS_LAYOUTS[s.layout]?.[0]||s.layout)} · ${s.themeAssetIds.length} theme design${s.themeAssetIds.length===1?'':'s'} · ${s.referenceAssetIds.length} reference${s.referenceAssetIds.length===1?'':'s'}</p><p class="ds-prompt">${esc(s.prompt||'No written rules yet.')}</p><div class="row wrap">${state.session.aiEnabled?button('<i class="i i-sparkles"></i> Test','ds-test',`data-style="${esc(s.id)}"`,'small primary'):''}${admin()?button('Edit','ds-edit',`data-style="${esc(s.id)}"`,'small'):''}</div></div></article>`;}).join('')}</div>`;
 }
 function dsEditor(){
@@ -77,7 +85,7 @@ document.addEventListener('click',async e=>{
   }catch(err){toast(err.message,true);}finally{if(el.isConnected){el.disabled=false;el.innerHTML=old;}}
 },true);
 document.addEventListener('change',async e=>{
-  if(e.target.id==='ds-brand'){state.dsBrand=Number(e.target.value);$('#ds-body').innerHTML='<p class="hint"><span class="spinner small"></span> Loading styles…</p>';loadStyles();return;}
+  if(e.target.id==='ds-brand'){state.dsBrand=Number(e.target.value);$('#ds-body').innerHTML='<p class="hint"><span class="spinner small"></span> Loading styles…</p>';$('#ds-master-body').innerHTML='<p class="hint"><span class="spinner small"></span> Loading…</p>';loadStyles();return;}
   if(!['ds-up-theme','ds-up-ref'].includes(e.target.id))return;
   const s=dsRead(),key=e.target.dataset.key,files=[...e.target.files];
   const room=8-s.themeAssetIds.length-s.referenceAssetIds.length;if(files.length>room){toast(`A style can hold 8 images. ${room>0?`Choose up to ${room} more.`:'Remove one first.'}`,true);return;}
@@ -90,7 +98,11 @@ document.addEventListener('submit',async e=>{
   if(e.target.id==='ds-form'){e.preventDefault();e.stopImmediatePropagation();const s=dsRead(),btn=e.target.querySelector('button[type=submit]');btn.disabled=true;
     try{const body={name:s.name,layout:s.layout,prompt:s.prompt,avoid:s.avoid,themeAssetIds:s.themeAssetIds,referenceAssetIds:s.referenceAssetIds,logo:s.logo};await api(`/brands/${s.brandId}/design-styles${s.id?'/'+s.id:''}`,{method:s.id?'PUT':'POST',body});$('#modal').close();toast(s.id?'Style saved.':'Style created. Press Test to try it.');state.dsBrand=s.brandId;if($('#ds-brand'))$('#ds-brand').value=s.brandId;loadStyles();}
     catch(err){toast(err.message,true);}finally{if(btn.isConnected)btn.disabled=false;}}
+  if(e.target.id==='ds-master-form'){e.preventDefault();e.stopImmediatePropagation();const id=Number(dsBrand()),btn=e.target.querySelector('button[type=submit]');btn.disabled=true;
+    try{const m=await api(`/brands/${id}/design-master`,{method:'PUT',body:{prompt:$('#ds-m-prompt').value,avoid:$('#ds-m-avoid').value}});$('#ds-master-body').innerHTML=dsMaster(m);toast(m.prompt?`Master prompt saved. Every new premium image for ${byBrand(id)?.name} follows it.`:'Master prompt removed.');}
+    catch(err){toast(err.message,true);}finally{if(btn.isConnected)btn.disabled=false;}return;}
   if(e.target.id==='ds-test-form'){e.preventDefault();e.stopImmediatePropagation();const btn=e.target.querySelector('button[type=submit]'),style=state.dsList.find(s=>s.id===e.target.dataset.style);btn.disabled=true;btn.textContent='Drawing… (up to a minute)';
     try{const a=await api(`/brands/${style.brandId}/creative`,{method:'POST',body:{headline:$('#ds-t-headline').value,kicker:$('#ds-t-kicker').value,brief:$('#ds-t-brief').value,styleId:style.id}});$('#ds-t-result').innerHTML=`<img class="ds-result" src="/api/assets/${esc(a.id)}" alt="Test image in the ${esc(style.name)} style"><p class="hint">Not quite right? Adjust the style rules or images under Edit and test again.</p>`;}
-    catch(err){toast(err.message,true);}finally{if(btn.isConnected){btn.disabled=false;btn.textContent='<i class="i i-sparkles"></i> Make another';}}}
+    catch(err){toast(err.message,true);}finally{if(btn.isConnected){btn.disabled=false;btn.innerHTML='<i class="i i-sparkles"></i> Make another';}}}
 },true);
+document.addEventListener('input',e=>{if(e.target.id==='ds-m-prompt'&&$('#ds-m-count'))$('#ds-m-count').textContent=e.target.value.length.toLocaleString();});

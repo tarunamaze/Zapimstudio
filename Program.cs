@@ -656,6 +656,17 @@ api.MapGet("/brands/{brandId:int}/design-styles", async (int brandId, HttpContex
     await Rules.Brand(ctx, db, brandId); var chosen = settings.Current.DesignStyleIds;
     return styles.ForBrand(brandId).Select(x => new { x.Id, x.BrandId, x.Name, x.Layout, x.Prompt, x.Avoid, x.ThemeAssetIds, x.ReferenceAssetIds, x.Logo, x.UpdatedAt, autopilot = chosen.Contains(x.Id) });
 });
+// A brand's master visual prompt, added to every premium image of the brand (Autopilot included).
+api.MapGet("/brands/{brandId:int}/design-master", async (int brandId, HttpContext ctx, MarketingDb db, DesignStyles styles) =>
+{
+    await Rules.Brand(ctx, db, brandId); return styles.Master(brandId);
+});
+api.MapPut("/brands/{brandId:int}/design-master", async (int brandId, BrandMasterInput input, HttpContext ctx, MarketingDb db, DesignStyles styles) =>
+{
+    Rules.Admin(ctx); await Rules.Brand(ctx, db, brandId);
+    var master = styles.SaveMaster(brandId, input);
+    db.Audit.Add(new AuditEntry { BrandId = brandId, UserId = Rules.UserId(ctx), Action = master.Prompt.Length + master.Avoid.Length > 0 ? "Master visual prompt saved" : "Master visual prompt removed" }); await db.SaveChangesAsync(); return master;
+});
 api.MapPost("/brands/{brandId:int}/design-styles", async (int brandId, DesignStyleInput input, HttpContext ctx, MarketingDb db, DesignStyles styles) =>
 {
     Rules.Admin(ctx); await Rules.Brand(ctx, db, brandId); DesignStyles.Validate(input, await BrandImages(db, brandId));

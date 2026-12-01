@@ -22,6 +22,11 @@ public record DesignStyle
     public string[] Images => [.. ThemeAssetIds, .. ReferenceAssetIds];
 }
 
+// A brand's master visual prompt: the brand-wide art direction (palette, typography, people, finish, things to avoid)
+// added to every premium image of the brand, Autopilot's included, with or without a design style.
+public record BrandMaster(string Prompt = "", string Avoid = "", DateTime UpdatedAt = default);
+public record BrandMasterInput(string Prompt = "", string Avoid = "");
+
 public record DesignStyleInput(string Name = "", string Layout = "overlay", string Prompt = "", string Avoid = "", string[]? ThemeAssetIds = null, string[]? ReferenceAssetIds = null, bool Logo = true);
 
 // Styles are kept in design-styles.json in the storage folder (no schema changes; see CLAUDE.md).
@@ -36,6 +41,26 @@ public class DesignStyles(Storage storage)
     public List<DesignStyle> All() { lock (gate) return Load(); }
     public List<DesignStyle> ForBrand(int brandId) => All().Where(s => s.BrandId == brandId).OrderBy(s => s.Name).ToList();
     public DesignStyle? Find(string id) => All().FirstOrDefault(s => s.Id == id);
+
+    public const int MasterLimit = 10000, MasterAvoidLimit = 3000;
+    private string MasterPath => Path.Combine(storage.Root, "design-master.json");
+    private Dictionary<int, BrandMaster> LoadMasters() => File.Exists(MasterPath) ? JsonSerializer.Deserialize<Dictionary<int, BrandMaster>>(File.ReadAllText(MasterPath)) ?? [] : [];
+    public BrandMaster Master(int brandId) { lock (gate) return LoadMasters().GetValueOrDefault(brandId) ?? new BrandMaster(); }
+
+    // Saving an empty prompt and avoid list removes the brand's master prompt.
+    public BrandMaster SaveMaster(int brandId, BrandMasterInput i)
+    {
+        var prompt = (i.Prompt ?? "").Trim(); var avoid = (i.Avoid ?? "").Trim();
+        Rules.Require(prompt.Length <= MasterLimit && avoid.Length <= MasterAvoidLimit, $"Keep the master prompt under {MasterLimit:N0} characters and the things to avoid under {MasterAvoidLimit:N0}.");
+        lock (gate)
+        {
+            var all = LoadMasters();
+            var master = new BrandMaster(prompt, avoid, DateTime.UtcNow);
+            if (prompt.Length == 0 && avoid.Length == 0) all.Remove(brandId); else all[brandId] = master;
+            File.WriteAllText(MasterPath, JsonSerializer.Serialize(all));
+            return prompt.Length == 0 && avoid.Length == 0 ? new BrandMaster() : master;
+        }
+    }
 
     public static void Validate(DesignStyleInput i, IReadOnlyCollection<string> brandImages)
     {
