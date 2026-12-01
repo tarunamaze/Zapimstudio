@@ -14,7 +14,7 @@ public static class Creative
         return (Load("PlusJakartaSans-ExtraBold.ttf"), Load("Inter-SemiBold.otf"), Load("Inter-Medium.otf"));
     });
 
-    public static byte[] Compose(byte[]? artwork, byte[]? logo, string brandName, string brandColor, string website, string headline, string kicker)
+    public static byte[] Compose(byte[]? artwork, byte[]? logo, string brandName, string brandColor, string website, string headline, string kicker, string phone = "", string email = "")
     {
         var (display, label, body) = Fonts.Value;
         var brand = SKColor.TryParse(brandColor, out var c) ? c : new SKColor(0x00, 0x38, 0xC9);
@@ -93,10 +93,7 @@ public static class Creative
         // Violet-to-pink accent bar and the website.
         using var bar = new SKPaint { IsAntialias = true, Shader = SKShader.CreateLinearGradient(new SKPoint(Margin, 0), new SKPoint(Margin + 160, 0), [new SKColor(0x5E, 0x34, 0xF1), new SKColor(0xFF, 0x39, 0x64)], SKShaderTileMode.Clamp) };
         canvas.DrawRoundRect(new SKRect(Margin, barY, Margin + 160, barY + 7), 3.5f, 3.5f, bar);
-        using var siteFont = new SKFont(body, 26);
-        using var sitePaint = new SKPaint { IsAntialias = true, Color = new SKColor(255, 255, 255, 215) };
-        var site = (string.IsNullOrWhiteSpace(website) ? brandName : website).Replace("https://", "").Replace("http://", "").TrimEnd('/');
-        canvas.DrawText(site, Margin, footerY, SKTextAlign.Left, siteFont, sitePaint);
+        DrawFooter(canvas, string.IsNullOrWhiteSpace(website) ? brandName : website, phone, email, onDark: true);
 
         using var snapshot = surface.Snapshot();
         using var data = snapshot.Encode(SKEncodedImageFormat.Jpeg, 90);
@@ -311,33 +308,59 @@ public static class Creative
             }
         }
 
-        // Footer: phone, website and email in black icon circles with dark text, above a hairline.
-        var site = (string.IsNullOrWhiteSpace(website) ? "" : website).Replace("https://", "").Replace("http://", "").TrimEnd('/');
+        DrawFooter(canvas, website, phone, email);
+
+        using var snapshot = surface.Snapshot();
+        using var data = snapshot.Encode(SKEncodedImageFormat.Jpeg, 92);
+        return data.ToArray();
+    }
+
+    // The contact footer every composed post carries: phone, website and email (the brand's master prompt settings),
+    // each in a black icon circle with dark text above a hairline; on dark layouts white text and translucent circles.
+    private static void DrawFooter(SKCanvas canvas, string website, string phone, string email, bool onDark = false)
+    {
+        var body = Fonts.Value.Body;
+        var site = (website ?? "").Replace("https://", "").Replace("http://", "").TrimEnd('/');
         var items = new List<(char Icon, string Text)>();
         if (!string.IsNullOrWhiteSpace(phone)) items.Add(('p', phone.Trim()));
         if (site.Length > 0) items.Add(('w', site));
         if (!string.IsNullOrWhiteSpace(email)) items.Add(('m', email.Trim()));
-        if (items.Count > 0)
+        if (items.Count == 0) return;
+        using var footFont = new SKFont(body, 24) { Subpixel = true };
+        var colW = (Size - Margin * 2f) / items.Count;
+        while (items.Any(it => footFont.MeasureText(it.Text) + 54 > colW) && footFont.Size > 17) footFont.Size -= 1;
+        using var hair = new SKPaint { IsAntialias = true, Color = onDark ? new SKColor(255, 255, 255, 60) : new SKColor(0x0B, 0x0E, 0x1A, 34) };
+        canvas.DrawRect(new SKRect(Margin, 964, Size - Margin, 965.5f), hair);
+        using var footPaint = new SKPaint { IsAntialias = true, Color = onDark ? new SKColor(255, 255, 255, 230) : new SKColor(0x1B, 0x1F, 0x2E) };
+        using var dot = new SKPaint { IsAntialias = true, Color = onDark ? new SKColor(255, 255, 255, 50) : new SKColor(0x0B, 0x0E, 0x1A) };
+        const float fy = 1016;
+        for (var i = 0; i < items.Count; i++)
         {
-            using var footFont = new SKFont(body, 24) { Subpixel = true };
-            var colW = (Size - Margin * 2f) / items.Count;
-            while (items.Any(it => footFont.MeasureText(it.Text) + 54 > colW) && footFont.Size > 17) footFont.Size -= 1;
-            using var hair = new SKPaint { IsAntialias = true, Color = new SKColor(0x0B, 0x0E, 0x1A, 34) };
-            canvas.DrawRect(new SKRect(Margin, 964, Size - Margin, 965.5f), hair);
-            using var footPaint = new SKPaint { IsAntialias = true, Color = new SKColor(0x1B, 0x1F, 0x2E) };
-            using var dot = new SKPaint { IsAntialias = true, Color = ink };
-            const float fy = 1016;
-            for (var i = 0; i < items.Count; i++)
-            {
-                var (icon, text2) = items[i];
-                var width = 40 + 14 + footFont.MeasureText(text2);
-                var fx = items.Count == 1 ? Margin : i == 0 ? Margin : i == items.Count - 1 ? Size - Margin - width : Margin + colW * i + (colW - width) / 2;
-                canvas.DrawCircle(fx + 20, fy, 20, dot);
-                DrawIcon(canvas, icon, fx + 20, fy);
-                canvas.DrawText(text2, fx + 54, fy + footFont.Size * 0.36f, SKTextAlign.Left, footFont, footPaint);
-            }
+            var (icon, text) = items[i];
+            var width = 40 + 14 + footFont.MeasureText(text);
+            var fx = items.Count == 1 || i == 0 ? Margin : i == items.Count - 1 ? Size - Margin - width : Margin + colW * i + (colW - width) / 2;
+            canvas.DrawCircle(fx + 20, fy, 20, dot);
+            DrawIcon(canvas, icon, fx + 20, fy);
+            canvas.DrawText(text, fx + 54, fy + footFont.Size * 0.36f, SKTextAlign.Left, footFont, footPaint);
         }
+    }
 
+    // A finished design (e.g. a post the AI drew whole) as 1080x1080 with the contact footer on a light band at the bottom.
+    public static byte[] WithFooter(byte[] design, string website, string phone, string email)
+    {
+        using var surface = SKSurface.Create(new SKImageInfo(Size, Size, SKColorType.Rgba8888, SKAlphaType.Premul));
+        var canvas = surface.Canvas;
+        canvas.Clear(SKColors.White);
+        using var art = SKBitmap.Decode(design);
+        if (art is not null)
+        {
+            var k = Math.Max((float)Size / art.Width, (float)Size / art.Height);
+            float w = art.Width * k, h = art.Height * k;
+            using var image = SKImage.FromBitmap(art);
+            canvas.DrawImage(image, new SKRect((Size - w) / 2, (Size - h) / 2, (Size + w) / 2, (Size + h) / 2), new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear));
+        }
+        FillRect(canvas, new SKRect(0, 905, Size, Size), new SKPoint(0, 905), new SKPoint(0, 950), [new SKColor(0xFB, 0xF9, 0xFF, 0), new SKColor(0xFB, 0xF9, 0xFF, 246)], null);
+        DrawFooter(canvas, website, phone, email);
         using var snapshot = surface.Snapshot();
         using var data = snapshot.Encode(SKEncodedImageFormat.Jpeg, 92);
         return data.ToArray();

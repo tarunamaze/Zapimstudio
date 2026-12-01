@@ -554,6 +554,7 @@ def main():
             full = admin.call(f'/api/brands/{b["id"]}/design-styles', "POST", dict(style_in, name="Full designs", layout="full", referenceAssetIds=[]))
             admin.call(f'/api/brands/{b["id"]}/creative', "POST", {"headline": "Every channel, one inbox", "styleId": full["id"]})
             check(FakeMetricool.edits[-1]["images"] == 1 and "Every channel, one inbox" in FakeMetricool.edits[-1]["prompt"], "A full-design style asks the AI to draw the whole post, headline included")
+            check("contact footer" in FakeMetricool.edits[-1]["prompt"] and "Website line" not in FakeMetricool.edits[-1]["prompt"], "A full-design style leaves the footer to Studio, which adds phone, website and email")
             # Master prompt: brand-wide art direction added to every premium image of the brand.
             master_in = {"prompt": "Premium B2B look. Primary purple #6F4DC3, lavender, white. Real people at work with clean glass UI cards.", "avoid": "No hacker themes.", "phone": "+91 70655 80655", "email": "support@example.com"}
             editor.call(f'/api/brands/{b["id"]}/design-master', "PUT", master_in, expected=403)

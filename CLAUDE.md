@@ -86,7 +86,10 @@ locally), plain HTML/CSS/JS front end in `wwwroot` (no build step). See `README.
   sets one logo, a tight heavy headline (Plus Jakarta, -3% tracking; last line in a brand-purple gradient with a curved
   underline), a gradient pill button with the
   eyebrow, and a footer with phone, website and email in black icon circles (phone/email saved with the master prompt). Prompts end with `NoMarks`
-  (no logos, wordmarks or text anywhere, incl. clothing) so the AI never adds a second logo. Autopilot `VisualMix`
+  (no logos, wordmarks or text anywhere, incl. clothing) so the AI never adds a second logo.
+- Every composed post carries the same contact footer (`Creative.DrawFooter`: phone, website, email from the master prompt):
+  "ai" and styled "overlay" posts use `ComposeClean`; styled "full" posts get it stamped on by `Creative.WithFooter` (the AI is
+  told to leave the bottom 12% empty and draw no contact details); the older "art" layout shows it in white. Autopilot `VisualMix`
   (mix/people/graphic): `ContentService.PickVisual` gives each post a random cast, place and shot, or a graphic idea, passed to
   the copy (`visualType`) and the image. Topic rotation is a round robin (`AutopilotStateData.TopicOrder`).
 - Metricool also feeds: live confirmation (`GET /v2/scheduler/posts/{id}` every 10 minutes for 7 days after sending),

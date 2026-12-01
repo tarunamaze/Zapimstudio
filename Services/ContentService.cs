@@ -19,7 +19,7 @@ public class ContentService(IHttpClientFactory factory, OpenAiSettings ai, Marke
     // Every image should look made by a senior designer, not like generic AI art.
     private const string DesignerLook = " It must look like a senior graphic designer at a premium agency made it: a clear idea, realistic photography or clean product-style 3D, " +
         "restrained interface elements, natural light, generous space. Never hacker or cyber-security imagery, matrix code rain, dark neon cyber scenes, glowing circuit boards, " +
-        "robots, holographic faces, data tunnels or cluttered sci-fi. People wear plain clothing with no logos, brand names, letters or prints.";
+        "robots, holographic faces, data tunnels or cluttered sci-fi. People are Indian professionals in formal business wear or professional work uniforms, plain, with no logos, brand names, letters or prints.";
     // Comes last in an image prompt, after the master brief: Studio adds the logo and words itself, so the AI must draw none
     // (otherwise it adds a second, faint logo next to Studio's, or a brand logo on someone's shirt).
     private const string NoMarks = " Final rule, above everything else: draw no logo, wordmark, brand name, letters, numbers or text anywhere in the image, not even faint, as a watermark, on clothing or on screens; Studio adds the brand's logo and words itself.";
@@ -35,15 +35,28 @@ public class ContentService(IHttpClientFactory factory, OpenAiSettings ai, Marke
     // What each Autopilot picture shows, so posts do not repeat one person, outfit, place or idea: people photography with a
     // fresh cast, setting and shot each time, or a graphic design without people. "mix" alternates between the two.
     public static readonly string[] VisualMixes = ["mix", "people", "graphic"];
+    // Indian professionals in formal business wear or work uniforms, women and men of different ages, outfit and hair
+    // spelled out so each post shows a clearly different person.
     private static readonly string[] Casts =
     [
-        "a woman in her twenties with curly hair, wearing a mustard knit top", "a man in his forties with a trimmed beard, in a navy polo shirt",
-        "a woman in her fifties with short grey hair, in a soft cardigan", "a young man with glasses in a grey hoodie", "a woman in a hijab and a beige blazer",
-        "a Sikh man in a turban and a crisp white shirt", "a woman in her thirties in a printed cotton kurti", "a man in his thirties in a linen kurta",
-        "two colleagues of different ages talking over a laptop", "a small team of three around a table", "a delivery rider in a branded jacket",
-        "a shop owner in an apron behind the counter", "a doctor in a white coat at a reception desk", "a woman in a green saree at a store counter",
-        "a man in his sixties in a checked shirt reading his phone", "a young woman with a ponytail in a denim jacket", "a man in a black turtleneck at a standing desk",
-        "a customer-support agent wearing a headset, in a teal shirt"
+        "a young Indian woman in her early twenties with her hair tied in a neat ponytail, in a crisp white formal shirt and navy trousers with an office ID lanyard",
+        "a young Indian man in his early twenties, clean-shaven with short hair, in a light-blue formal shirt, dark tie and grey trousers",
+        "an Indian businesswoman in her thirties with shoulder-length open hair, in a tailored charcoal blazer over a white blouse",
+        "an Indian businessman in his forties with a neatly trimmed beard, in a navy two-piece suit and white shirt",
+        "an Indian woman in her late twenties with her hair in a low bun, in a maroon formal kurta with a matching dupatta, office-ready",
+        "an Indian man in his thirties in a black blazer over a crisp white shirt, no tie, hair neatly combed",
+        "an experienced Indian woman in her fifties with short grey hair, in an elegant pastel silk saree with a formal blouse",
+        "a senior Indian man in his fifties with greying hair and glasses, in a grey suit and burgundy tie",
+        "a young Indian woman customer-support agent with her hair tied back, wearing a company uniform polo in navy and a headset",
+        "a young Indian man customer-support agent in a light-grey uniform polo with a headset, short neat hair",
+        "an Indian woman bank officer in a formal uniform blazer with a name badge, hair in a neat bun",
+        "an Indian retail store manager, a man in his thirties, in a formal white shirt with a dark waistcoat and name badge",
+        "an Indian woman doctor in her thirties in a white coat over formal clothes, stethoscope around her neck, hair tied back",
+        "an Indian logistics supervisor, a man in his thirties, in a high-visibility vest over a formal shirt, holding a tablet",
+        "two Indian colleagues, a woman and a man in their late twenties, in formal business wear reviewing a laptop together",
+        "a small team of three Indian professionals of different ages, two men and one woman, in smart formal office wear around a table",
+        "an Indian woman sales executive in her twenties in a fitted beige blazer and black trousers, open straight hair",
+        "an Indian man in his late twenties in a formal sky-blue shirt with sleeves neatly folded, wearing a smartwatch"
     ];
     private static readonly string[] Places =
     [
@@ -71,7 +84,7 @@ public class ContentService(IHttpClientFactory factory, OpenAiSettings ai, Marke
         var graphic = mix == "graphic" || (mix != "people" && (index + Random.Shared.Next(2)) % 2 == 1);
         return graphic
             ? $"Visual type for this post: a graphic design with no people or photography. Idea: {Pick(Graphics)}."
-            : $"Visual type for this post: real people photography. Cast: {Pick(Casts)}. Setting: {Pick(Places)}. Shot: {Pick(Shots)}. Use this person, outfit and place, not ones from earlier posts.";
+            : $"Visual type for this post: real people photography. Cast: {Pick(Casts)}, dressed exactly as described. Setting: {Pick(Places)}. Shot: {Pick(Shots)}. Use this person, outfit and place, not ones from earlier posts or from the attached images.";
     }
     private static readonly string[] Layouts = ["editorial", "photo", "none", "carousel"];
     public static readonly string[] Platforms = ["LinkedIn", "Instagram", "Facebook", "Google"];
@@ -373,7 +386,8 @@ public class ContentService(IHttpClientFactory factory, OpenAiSettings ai, Marke
         if (style == "art")
         {
             var logoBytes = logo && brand.LogoAssetId.Length > 0 && File.Exists(storage.AssetPath(brand.LogoAssetId)) ? await File.ReadAllBytesAsync(storage.AssetPath(brand.LogoAssetId), ct) : null;
-            final = Creative.Compose(art, logoBytes, brand.Name, brand.Color, brand.Website, headline, kicker);
+            var contact = styles.Master(brand.Id);
+            final = Creative.Compose(art, logoBytes, brand.Name, brand.Color, brand.Website, headline, kicker, contact.Phone, contact.Email);
         }
         return await storage.Save(db, brand.Id, final, "premium-creative.jpg");
     }
@@ -389,21 +403,25 @@ public class ContentService(IHttpClientFactory factory, OpenAiSettings ai, Marke
         string order = "";
         if (themes.Count > 0) { order += $" Images 1-{themes.Count} are the brand's approved theme designs: take only their visual style from them (colour palette, gradients, lighting, rendering, typography feel, graphic elements, spacing and mood), not their content or layout."; images.AddRange(themes); }
         if (references.Count > 0) { order += $" Images {images.Count + 1}-{images.Count + references.Count} are reference images: the kinds of subjects, objects and textures they show may appear where they suit the topic, drawn afresh, never copied."; images.AddRange(references); }
+        var contact = styles.Master(brand.Id);
         byte[] final;
         if (design.Layout == "full")
         {
             if (logoBytes is not null) { images.Add(Creative.Shrink(logoBytes)); order += $" Image {images.Count} is the brand logo: place it exactly as the theme designs place a logo, unchanged."; }
             var prompt = $"Create a brand-new finished square social media post for {brand.Name} that belongs to the same visual series as the theme designs.{order} {Fresh} " +
-                $"Headline printed exactly as: \"{headline}\". Small eyebrow text: \"{kicker}\". {(brand.Website.Length > 0 ? $"Website line: \"{new Uri(brand.Website).Host}\". " : "")}Topic and visual idea: {direction}.{rules} " +
+                $"Headline printed exactly as: \"{headline}\". Small eyebrow text: \"{kicker}\". Topic and visual idea: {direction}.{rules} " +
+                "Keep the bottom 12% of the image plain and light with nothing in it: Studio adds the contact footer (phone, website, email) there, so draw no website, phone number or email anywhere. " +
                 "Copy none of the words in the attached images. Spell every word exactly as given and add no other text, no fake logos, no statistics, no customer names, no prices.";
-            final = await ImageFromReferences(openAi, prompt, images, "high", ct);
+            final = Creative.WithFooter(await ImageFromReferences(openAi, prompt, images, "high", ct), brand.Website, contact.Phone, contact.Email);
         }
         else
         {
+            // Same text layouts and contact footer as AI-designed posts, on artwork in the style's look.
+            var layout = Creative.PickLayout();
             var prompt = $"Create new artwork for a {brand.Name} social post in the same visual style as the attached images.{order}{(images.Count > 0 ? " " + Fresh : "")} Subject: {direction}.{rules} " +
-                "Keep the lower half calmer and darker so a headline can sit there. Absolutely no text, letters, numbers, logos, watermarks or UI with readable words, even though the attached images contain text." + NoMarks;
+                $"{Creative.LayoutBrief(layout)} Studio sets the logo, headline and contact footer there. Absolutely no text, letters, numbers, logos, watermarks or UI with readable words, even though the attached images contain text." + NoMarks;
             var art = images.Count > 0 ? await ImageFromReferences(openAi, prompt, images, "high", ct) : await ImageBytes(openAi, prompt, "high", ct);
-            final = Creative.Compose(art, logoBytes, brand.Name, brand.Color, brand.Website, headline, kicker);
+            final = Creative.ComposeClean(art, logoBytes, brand.Name, brand.Color, brand.Website, headline, kicker, contact.Phone, contact.Email, layout);
         }
         return await storage.Save(db, brand.Id, final, $"premium-{Slug(design.Name)}.jpg");
     }
