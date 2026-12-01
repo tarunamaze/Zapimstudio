@@ -24,8 +24,9 @@ public record DesignStyle
 
 // A brand's master visual prompt: the brand-wide art direction (palette, typography, people, finish, things to avoid)
 // added to every premium image of the brand, Autopilot's included, with or without a design style.
-public record BrandMaster(string Prompt = "", string Avoid = "", DateTime UpdatedAt = default);
-public record BrandMasterInput(string Prompt = "", string Avoid = "");
+// Phone and Email are printed in the footer of AI-designed posts (with the brand website).
+public record BrandMaster(string Prompt = "", string Avoid = "", DateTime UpdatedAt = default, string Phone = "", string Email = "");
+public record BrandMasterInput(string Prompt = "", string Avoid = "", string Phone = "", string Email = "");
 
 public record DesignStyleInput(string Name = "", string Layout = "overlay", string Prompt = "", string Avoid = "", string[]? ThemeAssetIds = null, string[]? ReferenceAssetIds = null, bool Logo = true);
 
@@ -50,15 +51,18 @@ public class DesignStyles(Storage storage)
     // Saving an empty prompt and avoid list removes the brand's master prompt.
     public BrandMaster SaveMaster(int brandId, BrandMasterInput i)
     {
-        var prompt = (i.Prompt ?? "").Trim(); var avoid = (i.Avoid ?? "").Trim();
+        var prompt = (i.Prompt ?? "").Trim(); var avoid = (i.Avoid ?? "").Trim(); var phone = (i.Phone ?? "").Trim(); var email = (i.Email ?? "").Trim();
+        Rules.Require(phone.Length <= 30 && System.Text.RegularExpressions.Regex.IsMatch(phone, @"^[+0-9 ()\-]*$"), "Enter the phone number with digits, spaces, + ( ) or - only (up to 30 characters).");
+        Rules.Require(email.Length == 0 || (email.Length <= 100 && System.Text.RegularExpressions.Regex.IsMatch(email, @"^[^@\s]+@[^@\s]+\.[^@\s]+$")), "Enter a valid email address.");
         Rules.Require(prompt.Length <= MasterLimit && avoid.Length <= MasterAvoidLimit, $"Keep the master prompt under {MasterLimit:N0} characters and the things to avoid under {MasterAvoidLimit:N0}.");
         lock (gate)
         {
             var all = LoadMasters();
-            var master = new BrandMaster(prompt, avoid, DateTime.UtcNow);
-            if (prompt.Length == 0 && avoid.Length == 0) all.Remove(brandId); else all[brandId] = master;
+            var master = new BrandMaster(prompt, avoid, DateTime.UtcNow, phone, email);
+            var empty = prompt.Length == 0 && avoid.Length == 0 && phone.Length == 0 && email.Length == 0;
+            if (empty) all.Remove(brandId); else all[brandId] = master;
             File.WriteAllText(MasterPath, JsonSerializer.Serialize(all));
-            return prompt.Length == 0 && avoid.Length == 0 ? new BrandMaster() : master;
+            return empty ? new BrandMaster() : master;
         }
     }
 

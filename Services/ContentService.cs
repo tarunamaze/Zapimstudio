@@ -19,7 +19,10 @@ public class ContentService(IHttpClientFactory factory, OpenAiSettings ai, Marke
     // Every image should look made by a senior designer, not like generic AI art.
     private const string DesignerLook = " It must look like a senior graphic designer at a premium agency made it: a clear idea, realistic photography or clean product-style 3D, " +
         "restrained interface elements, natural light, generous space. Never hacker or cyber-security imagery, matrix code rain, dark neon cyber scenes, glowing circuit boards, " +
-        "robots, holographic faces, data tunnels or cluttered sci-fi.";
+        "robots, holographic faces, data tunnels or cluttered sci-fi. People wear plain clothing with no logos, brand names, letters or prints.";
+    // Comes last in an image prompt, after the master brief: Studio adds the logo and words itself, so the AI must draw none
+    // (otherwise it adds a second, faint logo next to Studio's, or a brand logo on someone's shirt).
+    private const string NoMarks = " Final rule, above everything else: draw no logo, wordmark, brand name, letters, numbers or text anywhere in the image, not even faint, as a watermark, on clothing or on screens; Studio adds the brand's logo and words itself.";
     // The brand's master visual prompt (Design styles page), added to every premium image of the brand.
     private string MasterBrief(Brand brand)
     {
@@ -354,16 +357,17 @@ public class ContentService(IHttpClientFactory factory, OpenAiSettings ai, Marke
         var look = lookNotes.Trim().Length > 0 ? $" Also: {lookNotes.Trim()}." : "";
         var prompt = style switch
         {
-            "photo" => $"A realistic, high-end editorial photograph for {brand.Name} ({brand.Audience}). Scene: {direction}. Natural light, shallow depth of field, premium magazine quality. No text, letters, numbers, logos or screens with readable words.{look}{master}",
-            "ai" => $"A finished premium square social media post design for {brand.Name}, like a campaign ad from a top creative agency. Topic and visual idea: {direction}. {palette} Keep the left 45% of the image calm, light and empty (soft white or a very light tint of the palette): Studio sets the logo, headline and website there as real text. Put the main visual on the right half, with depth and polish; graphic accents may flow softly into the empty area. Absolutely no text, letters, numbers, logos, watermarks or UI with readable words.{look}{master}",
-            _ => $"A premium key visual for a {brand.Name} social post about: {direction}. {palette} Realistic photography or polished product-style 3D, natural light, real depth, elegant composition. Keep the lower third simple and uncluttered: Studio sets the headline there. Absolutely no text, letters, numbers, logos, watermarks or UI with readable words.{look}{master}",
+            "photo" => $"A realistic, high-end editorial photograph for {brand.Name} ({brand.Audience}). Scene: {direction}. Natural light, shallow depth of field, premium magazine quality. No text, letters, numbers, logos or screens with readable words.{look}{master}{NoMarks}",
+            "ai" => $"A finished premium square social media post design for {brand.Name}, like a campaign ad from a top creative agency. Topic and visual idea: {direction}. {palette} Keep the left 45% of the image calm, light and empty (soft white or a very light tint of the palette) and the bottom 12% plain and light: Studio sets the logo, headline, a button and the contact line there as real text. Put the main visual on the right half, with depth and polish; graphic accents may flow softly into the empty area. Absolutely no text, letters, numbers, logos, watermarks or UI with readable words.{look}{master}{NoMarks}",
+            _ => $"A premium key visual for a {brand.Name} social post about: {direction}. {palette} Realistic photography or polished product-style 3D, natural light, real depth, elegant composition. Keep the lower third simple and uncluttered: Studio sets the headline there. Absolutely no text, letters, numbers, logos, watermarks or UI with readable words.{look}{master}{NoMarks}",
         };
         var art = await ImageBytes(openAi, prompt, "high", ct);
         byte[] final = art;
         if (style == "ai")
         {
             var logoBytes = logo && brand.LogoAssetId.Length > 0 && File.Exists(storage.AssetPath(brand.LogoAssetId)) ? await File.ReadAllBytesAsync(storage.AssetPath(brand.LogoAssetId), ct) : null;
-            final = Creative.ComposeClean(art, logoBytes, brand.Name, brand.Color, brand.Website, headline, kicker);
+            var contact = styles.Master(brand.Id);
+            final = Creative.ComposeClean(art, logoBytes, brand.Name, brand.Color, brand.Website, headline, kicker, contact.Phone, contact.Email);
         }
         if (style == "art")
         {
@@ -396,7 +400,7 @@ public class ContentService(IHttpClientFactory factory, OpenAiSettings ai, Marke
         else
         {
             var prompt = $"Create new artwork for a {brand.Name} social post in the same visual style as the attached images.{order}{(images.Count > 0 ? " " + Fresh : "")} Subject: {direction}.{rules} " +
-                "Keep the lower half calmer and darker so a headline can sit there. Absolutely no text, letters, numbers, logos, watermarks or UI with readable words, even though the attached images contain text.";
+                "Keep the lower half calmer and darker so a headline can sit there. Absolutely no text, letters, numbers, logos, watermarks or UI with readable words, even though the attached images contain text." + NoMarks;
             var art = images.Count > 0 ? await ImageFromReferences(openAi, prompt, images, "high", ct) : await ImageBytes(openAi, prompt, "high", ct);
             final = Creative.Compose(art, logoBytes, brand.Name, brand.Color, brand.Website, headline, kicker);
         }

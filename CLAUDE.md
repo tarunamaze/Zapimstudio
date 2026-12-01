@@ -79,8 +79,10 @@ locally), plain HTML/CSS/JS front end in `wwwroot` (no build step). See `README.
   added by `ContentService.MasterBrief` to every premium/AI image of the brand (styled or not) and passed to Autopilot's
   art direction as `visualBrief`. With a master prompt the default palette line is dropped. All image prompts also carry
   `DesignerLook` (designer-made, no hacker/neon/robot sci-fi). Styled images treat attached pictures as a style guide only.
-- Image style "ai" (AI-designed post): the AI draws the design with the left 45% light and empty; `Creative.ComposeClean` sets
-  logo, eyebrow, dark headline (last line in the brand colour), accent bar and website as real text. Autopilot `VisualMix`
+- Image style "ai" (AI-designed post): the AI draws the design with the left 45% and the footer light; `Creative.ComposeClean`
+  sets one logo, a dark headline (emphasis varies: gradient line, brand-colour line or none), a gradient pill button with the
+  eyebrow, and a footer with phone, website and email (phone/email saved with the master prompt). Prompts end with `NoMarks`
+  (no logos, wordmarks or text anywhere, incl. clothing) so the AI never adds a second logo. Autopilot `VisualMix`
   (mix/people/graphic): `ContentService.PickVisual` gives each post a random cast, place and shot, or a graphic idea, passed to
   the copy (`visualType`) and the image. Topic rotation is a round robin (`AutopilotStateData.TopicOrder`).
 - Metricool also feeds: live confirmation (`GET /v2/scheduler/posts/{id}` every 10 minutes for 7 days after sending),

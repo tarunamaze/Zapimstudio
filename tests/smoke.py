@@ -555,10 +555,13 @@ def main():
             admin.call(f'/api/brands/{b["id"]}/creative', "POST", {"headline": "Every channel, one inbox", "styleId": full["id"]})
             check(FakeMetricool.edits[-1]["images"] == 1 and "Every channel, one inbox" in FakeMetricool.edits[-1]["prompt"], "A full-design style asks the AI to draw the whole post, headline included")
             # Master prompt: brand-wide art direction added to every premium image of the brand.
-            master_in = {"prompt": "Premium B2B look. Primary purple #6F4DC3, lavender, white. Real people at work with clean glass UI cards.", "avoid": "No hacker themes."}
+            master_in = {"prompt": "Premium B2B look. Primary purple #6F4DC3, lavender, white. Real people at work with clean glass UI cards.", "avoid": "No hacker themes.", "phone": "+91 70655 80655", "email": "support@example.com"}
             editor.call(f'/api/brands/{b["id"]}/design-master', "PUT", master_in, expected=403)
             admin.call(f'/api/brands/{b["id"]}/design-master', "PUT", {"prompt": "x" * 10001}, expected=400)
+            admin.call(f'/api/brands/{b["id"]}/design-master', "PUT", dict(master_in, email="not-an-email"), expected=400)
+            admin.call(f'/api/brands/{b["id"]}/design-master', "PUT", dict(master_in, phone="call me"), expected=400)
             saved = admin.call(f'/api/brands/{b["id"]}/design-master', "PUT", master_in)
+            check(saved["phone"] == "+91 70655 80655" and saved["email"] == "support@example.com", "Phone and email for designs are saved with the master prompt")
             check(saved["prompt"] == master_in["prompt"] and admin.call(f'/api/brands/{b["id"]}/design-master')["avoid"] == "No hacker themes." and admin.call(f'/api/brands/{a["id"]}/design-master')["prompt"] == "", "A master prompt is saved per brand by an admin")
             admin.call(f'/api/brands/{b["id"]}/creative', "POST", {"headline": "Every channel, one inbox", "kicker": "omnichannel"})
             plain = [r for r in FakeMetricool.requests if r["path"] == "/images/generations"][-1]["body"]["prompt"]
