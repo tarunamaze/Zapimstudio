@@ -130,7 +130,8 @@ app.Use(async (ctx, next) =>
         await ctx.RequestServices.GetRequiredService<IAntiforgery>().ValidateRequestAsync(ctx);
     await next();
 });
-app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
+// The version shows the Git commit it was built from (the SDK adds it), so a deploy can be checked from outside.
+app.MapGet("/health", () => Results.Ok(new { status = "ok", version = typeof(Program).Assembly.GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false).OfType<System.Reflection.AssemblyInformationalVersionAttribute>().FirstOrDefault()?.InformationalVersion ?? "" }));
 app.MapGet("/api/session", async (HttpContext ctx, MarketingDb db, IAntiforgery csrf, MetricoolSettings metricoolSettings, OpenAiSettings openAiSettings) => new
 {
     csrfToken = csrf.GetAndStoreTokens(ctx).RequestToken,
