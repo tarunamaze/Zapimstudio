@@ -257,7 +257,15 @@ public class ContentService(IHttpClientFactory factory, OpenAiSettings ai, Marke
         using var request = Request("images/generations", openAi);
         request.Content = JsonContent.Create(new { model = openAi.ImageModel, prompt = prompt[..Math.Min(prompt.Length, 30000)], size = "1024x1024", quality, output_format = "jpeg", n = 1 });
         using var response = await factory.CreateClient("external").SendAsync(request, ct);
-        Rules.Require(response.IsSuccessStatusCode, $"Image generation failed ({(int)response.StatusCode}). Check your AI model access and quota.", 502);
+        if (!response.IsSuccessStatusCode)
+        {
+            // OpenAI explains the refusal (billing limit, unverified organisation, wrong model, blocked prompt); pass that on.
+            var reason = "";
+            try { using var err = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct)); reason = err.RootElement.GetProperty("error").GetProperty("message").GetString() ?? ""; } catch (Exception) { }
+            reason = Regex.Replace(reason, @"sk-[A-Za-z0-9_\-*]{6,}", "[key]");
+            if (reason.Length > 300) reason = reason[..300] + "…";
+            throw new RuleException($"Image generation failed ({(int)response.StatusCode}, model {openAi.ImageModel}). {(reason.Length > 0 ? "OpenAI says: " + reason : "Check your AI model access and quota.")}", 502);
+        }
         using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
         return Convert.FromBase64String(doc.RootElement.GetProperty("data")[0].GetProperty("b64_json").GetString()!);
     }
