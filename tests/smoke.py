@@ -203,7 +203,7 @@ class FakeMetricool(http.server.BaseHTTPRequestHandler):
         if self.path.startswith("/models/"):
             if self.headers.get("Authorization") != "Bearer test-openai-key-0123456789":
                 return self.reply(401, {})
-            return self.reply(200 if self.path in ("/models/gpt-4.1-mini", "/models/gpt-image-1") else 404, {})
+            return self.reply(200 if self.path in ("/models/gpt-4.1-mini", "/models/gpt-image-2.6-flare") else 404, {})
         if self.path == "/responses" and self.command == "POST":
             if self.headers.get("Authorization") != "Bearer test-openai-key-0123456789":
                 return self.reply(401, {})

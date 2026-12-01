@@ -66,7 +66,7 @@ locally), plain HTML/CSS/JS front end in `wwwroot` (no build step). See `README.
   publishing is on; otherwise the worker books approved ones once it is turned on. Settings in `autopilot.json`, working
   state (runs, monthly image spend, topics used, per-post kicker/art direction) in `autopilot-state.json`, both in the
   storage folder. Saved settings start paused; nothing is written until an admin turns it on or presses Run now.
-- Premium creatives: gpt-image-1 artwork (high quality, counted at $0.17 against the monthly budget) composed on the
+- Premium creatives: GPT image artwork (default `gpt-image-2.6-flare`; gpt-image-1 was shut down 23 Oct 2026) (high quality, counted at $0.17 against the monthly budget) composed on the
   server with SkiaSharp (`Services/Creative.cs`) into a 1080×1080 JPEG with headline, eyebrow, logo chip and website as
   real text; fonts are static files in `Fonts/` (woff2 in wwwroot can't be used by Skia).
 - Metricool also feeds: live confirmation (`GET /v2/scheduler/posts/{id}` every 10 minutes for 7 days after sending),

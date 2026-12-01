@@ -14,7 +14,7 @@ public class OpenAiSettings(IConfiguration config, Storage storage, IDataProtect
 {
     public string Api => (config["AI:BaseUrl"] is { Length: > 0 } url ? url : "https://api.openai.com/v1").TrimEnd('/');
     public string DefaultTextModel => config["AI:TextModel"] is { Length: > 0 } m ? m : "gpt-4.1-mini";
-    public string DefaultImageModel => config["AI:ImageModel"] is { Length: > 0 } m ? m : "gpt-image-1";
+    public string DefaultImageModel => config["AI:ImageModel"] is { Length: > 0 } m ? m : "gpt-image-2.6-flare";
     public string Source => Load() is not null ? "app" : config["AI:ApiKey"] is { Length: > 0 } ? "server" : "";
     public DateTime? UpdatedAt => Load()?.UpdatedAt;
     public OpenAiCredentials? Current => Load() is { } s

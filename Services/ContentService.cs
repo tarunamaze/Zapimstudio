@@ -270,7 +270,7 @@ public class ContentService(IHttpClientFactory factory, OpenAiSettings ai, Marke
         return Convert.FromBase64String(doc.RootElement.GetProperty("data")[0].GetProperty("b64_json").GetString()!);
     }
 
-    // What one premium image costs on OpenAI (gpt-image-1, 1024×1024, high quality), used for the monthly budget.
+    // What one premium image costs on OpenAI (GPT image model, 1024×1024, high quality; gpt-image-1 was $0.167), used for the monthly budget.
     public const decimal PremiumImageCost = 0.17m;
 
     // A finished premium creative: AI artwork in the brand's world with the headline, eyebrow, logo and website set
