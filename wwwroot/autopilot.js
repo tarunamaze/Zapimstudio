@@ -49,6 +49,7 @@ function detail(id){
   if(admin()&&['Draft','ChangesRequested','InReview'].includes(p.status))actions+=button('Post now','publish-confirm',`data-id="${id}"`,'small');
   if(p.status==='NeedsAttention'&&approver()&&nets(p).some(n=>p.deliveries?.[n]?.state!=='live'&&p.deliveries?.[n]?.state!=='sent'))actions+=button(Object.keys(p.deliveries||{}).length?'Retry failed networks':'Retry','transition',`data-id="${id}" data-transition="retry"`,'primary');
   if(editable&&(approver()||p.createdBy===state.session.user.id)&&state.session.aiEnabled)actions+=button('<i class="i i-sparkles"></i> New image','regen',`data-id="${id}" data-part="image"`,'small')+(p.autopilot?button('<i class="i i-sparkles"></i> Rewrite post','regen',`data-id="${id}" data-part="all"`,'small'):'');
+  if(p.status==='Scheduled'&&approver())actions+=button('Reschedule','schedule-form',`data-id="${id}"`,'primary');
   if(['Approved','Scheduled','InReview','ChangesRequested','Archived'].includes(p.status))actions+=button(p.status==='Scheduled'?'Cancel schedule':p.status==='Archived'?'Restore to draft':'Return to draft','transition',`data-id="${id}" data-transition="draft"`,p.status==='Archived'?'primary':'small');
   actions+=button('Duplicate','duplicate',`data-id="${id}"`,'small');
   if(!['Scheduled','Publishing','Archived'].includes(p.status))actions+=button('Archive','transition',`data-id="${id}" data-transition="archive"`,'ghost small');

@@ -175,6 +175,17 @@ public class AutopilotService(MarketingDb db, AutopilotSettings settings, Autopi
         (await db.Posts.Where(p => p.BrandId == brandId && p.Id != exceptPostId && p.Status != "Archived" && p.ScheduledAt != null).Select(p => p.ScheduledAt!.Value).ToListAsync(ct))
         .Select(t => new DateTime(t.Ticks - t.Ticks % TimeSpan.TicksPerMinute, DateTimeKind.Utc)).ToHashSet();
 
+    // Another post of the brand that is booked (scheduled, sending or sent) for the same minute: one post per brand per minute.
+    public static async Task<Post?> Clash(MarketingDb db, int brandId, int exceptPostId, DateTime when, CancellationToken ct = default)
+    {
+        var from = new DateTime(when.Ticks - when.Ticks % TimeSpan.TicksPerMinute, DateTimeKind.Utc); var to = from.AddMinutes(1);
+        return await db.Posts.AsNoTracking().FirstOrDefaultAsync(p => p.BrandId == brandId && p.Id != exceptPostId && (p.Status == "Scheduled" || p.Status == "Publishing" || p.Status == "Published")
+            && p.ScheduledAt >= from && p.ScheduledAt < to, ct);
+    }
+    // True when no other non-archived post of the brand holds that minute (booked, or suggested to an Autopilot draft).
+    public async Task<bool> IsFree(int brandId, int exceptPostId, DateTime when, CancellationToken ct) =>
+        !(await Taken(brandId, exceptPostId, ct)).Contains(new DateTime(when.Ticks - when.Ticks % TimeSpan.TicksPerMinute, DateTimeKind.Utc));
+
     public async Task<DateTime?> NextFreeSlot(int brandId, int exceptPostId, CancellationToken ct)
     {
         var c = settings.Current; var taken = await Taken(brandId, exceptPostId, ct);
@@ -236,7 +247,8 @@ public class AutopilotService(MarketingDb db, AutopilotSettings settings, Autopi
     // Approved Autopilot posts go into their slot, or the next free one when the slot has passed.
     public async Task<string> Book(Post post, CancellationToken ct)
     {
-        var when = post.ScheduledAt is { } s && s > DateTime.UtcNow.AddMinutes(2) ? s : await NextFreeSlot(post.BrandId, post.Id, ct);
+        // Its own slot unless another post is already booked for that minute (e.g. a restored post whose slot was refilled).
+        var when = post.ScheduledAt is { } s && s > DateTime.UtcNow.AddMinutes(2) && await Clash(db, post.BrandId, post.Id, s, ct) is null ? s : await NextFreeSlot(post.BrandId, post.Id, ct);
         Rules.Require(when.HasValue, "No free posting slot in the next 60 days. Add posting times under Settings, Autopilot.");
         await Publisher.CheckReady(db, metricoolSettings, metricool, config, post, when!.Value, ct);
         post.Status = "Scheduled"; post.ScheduledAt = when; post.Error = "";

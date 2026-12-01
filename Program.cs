@@ -222,17 +222,26 @@ api.MapPost("/posts/{id:int}/transition", async (int id, TransitionInput input, 
         case "changes": Rules.Approver(ctx); Rules.Require(old == "InReview", "Post is not in review."); Rules.Require(!string.IsNullOrWhiteSpace(input.Note) && input.Note.Length <= 2000, "Add a review note (up to 2,000 characters)."); post.Status = "ChangesRequested"; post.ReviewNote = input.Note; break;
         case "draft":
             Rules.Require(old is "InReview" or "Approved" or "Scheduled" or "ChangesRequested" or "Archived", "This post cannot return to draft."); post.Status = "Draft"; post.ApprovedBy = null;
-            // Autopilot posts keep their slot as the suggested time; other posts lose the scheduled time.
+            // Autopilot posts keep their slot as the suggested time; other posts lose the scheduled time. A post restored from
+            // the archive never takes a slot another post now holds: it gets the next free one instead (or none).
             if (!post.Autopilot) post.ScheduledAt = null;
+            else if (old == "Archived" && post.ScheduledAt is { } slot && (slot <= DateTime.UtcNow || !await autopilot.IsFree(post.BrandId, post.Id, slot, ctx.RequestAborted)))
+                post.ScheduledAt = await autopilot.NextFreeSlot(post.BrandId, post.Id, ctx.RequestAborted);
             break;
         case "schedule":
         case "publish":
             Rules.Approver(ctx);
             // Approvers schedule or publish approved posts; an administrator may also post a draft immediately ("Post now").
             if (input.Action == "publish" && old is "Draft" or "ChangesRequested" or "InReview") Rules.Admin(ctx);
+            // A scheduled post can be rescheduled to another time (it is only sent when that time comes).
+            else if (input.Action == "schedule") Rules.Require(old is "Approved" or "Scheduled", "Only approved or scheduled posts can be scheduled.");
             else Rules.Require(old == "Approved", "Only approved posts can be published.");
             var scheduled = input.Action == "publish" ? DateTime.UtcNow : input.ScheduledAt?.ToUniversalTime();
             Rules.Require(scheduled.HasValue && (input.Action == "publish" || scheduled > DateTime.UtcNow), "Choose a future date and time.");
+            // Several posts of a brand can go out on one day, but never two at the same time.
+            if (input.Action == "schedule" && await AutopilotService.Clash(db, post.BrandId, post.Id, scheduled!.Value, ctx.RequestAborted) is { } clash)
+                throw new RuleException($"\"{clash.Title}\" is already scheduled for that time. Choose a different time; several posts can go out on the same day.", 409);
+            if (old == "Scheduled") note = " (rescheduled)";
             await Publisher.CheckReady(db, metricoolSettings, metricool, builder.Configuration, post, scheduled!.Value);
             if (old != "Approved") post.ApprovedBy = Rules.UserId(ctx);
             post.Status = "Scheduled"; post.ScheduledAt = scheduled; post.Error = ""; break;

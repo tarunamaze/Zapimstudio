@@ -601,6 +601,10 @@ def main():
                     break
             rerun = FakeMetricool.autopilot_topics[before:]
             check(len(rerun) >= 2 and len(set(rerun[:4])) == min(4, len(rerun)) and rerun[0] == "Bulk email campaigns", "After archiving and adding a topic, Autopilot still rotates topics: " + ", ".join(rerun))
+            arch = next(p for p in admin.call("/api/posts") if p["brandId"] == b["id"] and p["autopilot"] and p["status"] == "Archived" and p["scheduledAt"])
+            restored = admin.call(f'/api/posts/{arch["id"]}/transition', "POST", {"action": "draft", "version": arch["version"]})
+            held = {p["scheduledAt"][:16] for p in admin.call("/api/posts") if p["brandId"] == b["id"] and p["id"] != arch["id"] and p["status"] != "Archived" and p["scheduledAt"]}
+            check(restored["status"] == "Draft" and (restored["scheduledAt"] or "")[:16] not in held, "A post restored from the archive never takes the slot of a post made since")
             admin.call("/api/autopilot", "PUT", config)
 
             # Analytics from Metricool.
@@ -798,6 +802,21 @@ def main():
             now_post = persisted.call(f'/api/brands/{b["id"]}/posts', "POST", dict(payload, title="Right now", platform="LinkedIn", caption="Posted immediately."))
             now_post = persisted.call(f'/api/posts/{now_post["id"]}/transition', "POST", {"action": "publish", "version": now_post["version"]})
             check(now_post["status"] == "Scheduled" and now_post["approvedBy"], "An administrator can post a draft immediately")
+            def approved(title):
+                p = persisted.call(f'/api/brands/{b["id"]}/posts', "POST", dict(payload, title=title, platform="LinkedIn", caption="Scheduled by hand."))
+                p = persisted.call(f'/api/posts/{p["id"]}/transition', "POST", {"action": "review", "version": p["version"]})
+                return persisted.call(f'/api/posts/{p["id"]}/transition', "POST", {"action": "approve", "version": p["version"]})
+            at = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=20)).replace(minute=0, second=0, microsecond=0)
+            iso = lambda d: d.strftime("%Y-%m-%dT%H:%M:%SZ")
+            one, two = approved("By hand one"), approved("By hand two")
+            one = persisted.call(f'/api/posts/{one["id"]}/transition', "POST", {"action": "schedule", "version": one["version"], "scheduledAt": iso(at)})
+            persisted.call(f'/api/posts/{two["id"]}/transition', "POST", {"action": "schedule", "version": two["version"], "scheduledAt": iso(at)}, expected=409)
+            two = persisted.call(f'/api/posts/{two["id"]}/transition', "POST", {"action": "schedule", "version": two["version"], "scheduledAt": iso(at + datetime.timedelta(hours=1))})
+            check(one["status"] == "Scheduled" and two["status"] == "Scheduled", "Posts of a brand can be scheduled on the same day, but not at the same time")
+            one = persisted.call(f'/api/posts/{one["id"]}/transition', "POST", {"action": "schedule", "version": one["version"], "scheduledAt": iso(at + datetime.timedelta(hours=2))})
+            check(one["status"] == "Scheduled" and one["scheduledAt"][:16] == iso(at + datetime.timedelta(hours=2))[:16], "A scheduled post can be rescheduled")
+            persisted.call(f'/api/posts/{one["id"]}/transition', "POST", {"action": "schedule", "version": one["version"], "scheduledAt": iso(at + datetime.timedelta(hours=1))}, expected=409)
+            check(True, "Rescheduling cannot take another post's time")
             check(mine[0]["body"]["text"] == "Read https://example.com/demo?utm_source=linkedin&utm_medium=social&utm_campaign=via-metricool, then https://www.example.com/a?x=1&utm_source=linkedin&utm_medium=social&utm_campaign=via-metricool#top and https://other.org/x", "Links to the brand's site get UTM tags when sent; other links are untouched")
             check(any(x["caption"] == tracked for x in persisted.call("/api/posts")), "The stored caption stays clean")
             instagram = persisted.call(f'/api/brands/{b["id"]}/posts', "POST", dict(payload, title="Instagram via Metricool", platform="Instagram", caption="Caption"))

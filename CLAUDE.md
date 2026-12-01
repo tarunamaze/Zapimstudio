@@ -87,6 +87,9 @@ locally), plain HTML/CSS/JS front end in `wwwroot` (no build step). See `README.
   underline), a gradient pill button with the
   eyebrow, and a footer with phone, website and email in black icon circles (phone/email saved with the master prompt). Prompts end with `NoMarks`
   (no logos, wordmarks or text anywhere, incl. clothing) so the AI never adds a second logo.
+- Scheduling: one post per brand per minute (`AutopilotService.Clash` on scheduled/sending/sent posts; 409 otherwise);
+  several per day are fine. Scheduled posts can be rescheduled ("schedule" action on a Scheduled post; they are only sent
+  when due). Autopilot `Book` and restoring an archived Autopilot post move to the next free slot instead of taking a held one.
 - Every composed post carries the same contact footer (`Creative.DrawFooter`: phone, website, email from the master prompt):
   "ai" and styled "overlay" posts use `ComposeClean`; styled "full" posts get it stamped on by `Creative.WithFooter` (the AI is
   told to leave the bottom 12% empty and draw no contact details); the older "art" layout shows it in white. Autopilot `VisualMix`
