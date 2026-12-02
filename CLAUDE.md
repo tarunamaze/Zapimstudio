@@ -12,7 +12,8 @@ locally), plain HTML/CSS/JS front end in `wwwroot` (no build step). See `README.
 - Database: SQL Server default instance, database `ZapimMarketing`, connection as `sa` (set in
   `appsettings.Production.json` in the site folder; never in Git).
 - First admin: `admin@zapim.com` (password set on the server by the owner; there is no password-reset flow yet).
-- `Publishing.Enabled` is `false` until the team is ready for scheduled posts to go out.
+- Live publishing is ON: `web.config` sets the environment variable `Publishing__Enabled=true` (overrides
+  `appsettings.Production.json`). To pause it, set it to `false` and publish again.
 
 ## Deploying
 - Publish with `.\deploy\iis\publish.ps1`: Web Deploy as `Administrator` to https://169.58.88.219:8172 using
